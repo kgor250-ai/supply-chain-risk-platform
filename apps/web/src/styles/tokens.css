@@ -116,6 +116,10 @@ a:hover {
 
 .nav-rail {
   width: 244px;
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
   background: var(--nav-bg);
   color: var(--nav-text);
   display: flex;
@@ -123,6 +127,7 @@ a:hover {
   flex-shrink: 0;
   border-right: 1px solid #1e293b;
   transition: width 0.18s ease;
+  overflow: hidden;
 }
 
 .nav-rail.collapsed {
