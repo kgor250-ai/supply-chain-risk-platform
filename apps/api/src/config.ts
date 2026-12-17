@@ -9,31 +9,36 @@ const currentDir = import.meta.dirname
     : process.cwd();
 
 const rootDir = path.resolve(currentDir, '../../../');
-const isNetlify = process.env.NETLIFY === 'true';
+const isNetlifyRuntime =
+  process.env.NETLIFY === 'true' ||
+  Boolean(process.env.NETLIFY_SITE_ID) ||
+  currentDir.startsWith('/opt/user') ||
+  fs.existsSync('/opt/user');
 
 const candidateMigrations = [
   path.resolve(currentDir, '../migrations'),
-  path.resolve(process.cwd(), 'apps/api/migrations'),
   path.resolve(currentDir, '../../apps/api/migrations'),
+  path.resolve(process.cwd(), 'apps/api/migrations'),
+  '/opt/user/apps/api/migrations',
 ];
-const migrationsDir = candidateMigrations.find((p) => fs.existsSync(p)) ?? candidateMigrations[1];
+const migrationsDir = candidateMigrations.find((p) => fs.existsSync(p)) ?? candidateMigrations[2];
 
 export const config = {
   nodeEnv: process.env.NODE_ENV ?? 'development',
   port: Number(process.env.PORT ?? 4000),
-  webOrigin: process.env.WEB_ORIGIN ?? process.env.URL ?? 'http://localhost:5173',
+  webOrigin: isNetlifyRuntime ? true : (process.env.WEB_ORIGIN ?? 'http://localhost:5173'),
   sqliteDbPath: process.env.SQLITE_DB_PATH
     ? path.resolve(process.env.SQLITE_DB_PATH)
-    : isNetlify
+    : isNetlifyRuntime
       ? '/tmp/pilot.db'
       : path.join(rootDir, 'data', 'pilot.db'),
   storageDir: process.env.STORAGE_DIR
     ? path.resolve(process.env.STORAGE_DIR)
-    : isNetlify
+    : isNetlifyRuntime
       ? '/tmp/storage'
       : path.join(rootDir, 'data', 'storage'),
   sessionSecret: process.env.SESSION_SECRET ?? 'dev-local-pilot-session-secret-change-in-prod',
-  cookieSecure: process.env.COOKIE_SECURE === 'true' || isNetlify,
+  cookieSecure: process.env.COOKIE_SECURE === 'true' || isNetlifyRuntime,
   defaultTimezone: process.env.DEFAULT_TIMEZONE ?? 'Asia/Kolkata',
   defaultCurrency: process.env.DEFAULT_CURRENCY ?? 'INR',
   demoAsOf: process.env.DEMO_AS_OF ?? '2026-12-15T07:20:00Z',
