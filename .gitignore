@@ -9,5 +9,6 @@ data/
 .env
 .env.local
 .netlify/
+.vercel/
 *.tsbuildinfo
 .DS_Store
