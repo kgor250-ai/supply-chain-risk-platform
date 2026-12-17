@@ -1,0 +1,21 @@
+{
+  "name": "supply-chain-pilot",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "migrate": "npm --workspace=apps/api run migrate",
+    "seed": "npm --workspace=apps/api run seed",
+    "reset:db": "npm --workspace=apps/api run reset",
+    "dev:api": "npm --workspace=apps/api run dev",
+    "dev:worker": "npm --workspace=apps/api run worker",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=apps/api run build && npm --workspace=apps/web run build",
+    "typecheck": "npm --workspace=apps/api run typecheck && npm --workspace=apps/web run typecheck",
+    "lint": "npm --workspace=apps/api run lint && npm --workspace=apps/web run lint",
+    "test": "npm --workspace=apps/api run test && npm --workspace=apps/web run test"
+  }
+}

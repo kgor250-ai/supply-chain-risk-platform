@@ -1,0 +1,179 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import type { DatabaseSync } from 'node:sqlite';
+import { authenticateRequest, requireCapability, requireCsrf, resolveScopedSiteIds, sqlInPlaceholders } from '../auth/rbac.js';
+import { recordAuditEvent } from '../domain/audit.js';
+import { AppError } from '../domain/types.js';
+
+export function registerMasterRoutes(app: FastifyInstance, db: DatabaseSync) {
+  app.get('/api/v1/products', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    const q = ((req.query as Record<string, string>)?.search ?? '').trim().toLowerCase();
+    let sql = 'SELECT * FROM products WHERE org_id = ? AND active = 1';
+    const params: string[] = [ctx.orgId];
+    if (q) {
+      sql += ' AND (LOWER(sku) LIKE ? OR LOWER(name) LIKE ? OR LOWER(category) LIKE ?)';
+      params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    sql += ' ORDER BY sku ASC';
+    return { items: db.prepare(sql).all(...params) };
+  });
+
+  app.post('/api/v1/products', async (req, reply) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'products:write', 'product');
+    const body = (req.body ?? {}) as {
+      sku?: string;
+      name?: string;
+      category?: string;
+      baseUom?: string;
+      unitCost?: number;
+      safetyStockDefault?: number;
+    };
+    if (!body.sku?.trim() || !body.name?.trim() || !body.category?.trim() || !body.baseUom?.trim()) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'sku, name, category, and baseUom are required.');
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    try {
+      db.prepare(
+        `INSERT INTO products (id, org_id, sku, name, category, base_uom, unit_cost, currency, safety_stock_default, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      ).run(
+        id,
+        ctx.orgId,
+        body.sku.trim(),
+        body.name.trim(),
+        body.category.trim(),
+        body.baseUom.trim(),
+        Number(body.unitCost ?? 0),
+        ctx.defaultCurrency,
+        Number(body.safetyStockDefault ?? 10),
+        now,
+        now
+      );
+    } catch {
+      throw new AppError(409, 'DUPLICATE_SKU', `SKU ${body.sku} already exists.`);
+    }
+    recordAuditEvent(db, {
+      orgId: ctx.orgId,
+      actorId: ctx.userId,
+      action: 'PRODUCT_CREATED',
+      entityType: 'product',
+      entityId: id,
+      outcome: 'SUCCESS',
+      details: { sku: body.sku },
+    });
+    reply.code(201);
+    return { product: db.prepare('SELECT * FROM products WHERE id = ?').get(id) };
+  });
+
+  app.get('/api/v1/suppliers', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    const query = req.query as { qualification?: string; search?: string; siteId?: string };
+    const siteIds = resolveScopedSiteIds(db, ctx, query.siteId, 'supplier');
+    const placeholders = sqlInPlaceholders(siteIds);
+
+    const params: string[] = [...siteIds, ctx.orgId];
+    let where = 'WHERE sup.org_id = ? AND sup.active = 1';
+    if (query.qualification && query.qualification !== 'all') {
+      where += ' AND sup.qualification_status = ?';
+      params.push(query.qualification);
+    }
+    if (query.search?.trim()) {
+      const q = `%${query.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(sup.supplier_code) LIKE ? OR LOWER(sup.name) LIKE ?)';
+      params.push(q, q);
+    }
+
+    const items = db
+      .prepare(
+        `SELECT sup.*,
+                COUNT(DISTINCT CASE WHEN po.site_id IN (${placeholders}) THEN po.id END) AS open_po_count,
+                COUNT(DISTINCT si.id) AS item_count
+         FROM suppliers sup
+         LEFT JOIN purchase_orders po ON po.supplier_id = sup.id AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
+         LEFT JOIN supplier_items si ON si.supplier_id = sup.id
+         ${where}
+         GROUP BY sup.id
+         ORDER BY sup.supplier_code ASC`
+      )
+      .all(...params);
+
+    return { items };
+  });
+
+  app.get('/api/v1/suppliers/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    const { id } = req.params as { id: string };
+    const supplier = db
+      .prepare('SELECT * FROM suppliers WHERE id = ? AND org_id = ?')
+      .get(id, ctx.orgId) as Record<string, unknown> | undefined;
+    if (!supplier) throw new AppError(404, 'NOT_FOUND', 'Supplier not found.');
+
+    const siteIds = resolveScopedSiteIds(db, ctx, undefined, 'supplier');
+    const placeholders = sqlInPlaceholders(siteIds);
+
+    const items = db
+      .prepare(
+        `SELECT si.*, p.sku, p.name AS product_name, p.base_uom
+         FROM supplier_items si
+         JOIN products p ON p.id = si.product_id
+         WHERE si.supplier_id = ? AND si.org_id = ?
+         ORDER BY p.sku ASC`
+      )
+      .all(id, ctx.orgId);
+
+    const lateLines = db
+      .prepare(
+        `SELECT po.id AS po_id, po.po_number, s.code AS site_code, p.sku, pol.due_date, pol.original_due_date,
+                (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS remaining_qty,
+                po.status
+         FROM purchase_order_lines pol
+         JOIN purchase_orders po ON po.id = pol.po_id
+         JOIN sites s ON s.id = po.site_id
+         JOIN products p ON p.id = pol.product_id
+         WHERE po.supplier_id = ? AND po.org_id = ? AND po.site_id IN (${placeholders})
+           AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
+         ORDER BY pol.due_date ASC`
+      )
+      .all(id, ctx.orgId, ...siteIds);
+
+    return { supplier, items, openLines: lateLines };
+  });
+
+  app.post('/api/v1/suppliers', async (req, reply) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'suppliers:write', 'supplier');
+    const body = (req.body ?? {}) as {
+      supplierCode?: string;
+      name?: string;
+      qualificationStatus?: string;
+      leadTimeDays?: number;
+      capacityPerWeek?: number;
+    };
+    if (!body.supplierCode?.trim() || !body.name?.trim()) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'supplierCode and name are required.');
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO suppliers (id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week, scorecard_period, active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'New supplier (no completed POs)', 1, ?, ?)`
+    ).run(
+      id,
+      ctx.orgId,
+      body.supplierCode.trim(),
+      body.name.trim(),
+      body.qualificationStatus ?? 'PENDING_AUDIT',
+      Number(body.leadTimeDays ?? 7),
+      Number(body.capacityPerWeek ?? 200),
+      now,
+      now
+    );
+    reply.code(201);
+    return { supplier: db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id) };
+  });
+}

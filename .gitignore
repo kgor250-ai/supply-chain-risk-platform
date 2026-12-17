@@ -1,0 +1,11 @@
+node_modules/
+dist/
+apps/api/dist/
+apps/web/dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+.DS_Store

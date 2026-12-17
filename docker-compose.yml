@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pilot
+      POSTGRES_PASSWORD: pilot_dev_password
+      POSTGRES_DB: supply_chain_pilot
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pilot -d supply_chain_pilot"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./apps/api
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      WEB_ORIGIN: http://localhost:5173
+      SQLITE_DB_PATH: /app/data/pilot.db
+      DATABASE_URL: postgresql://pilot:pilot_dev_password@postgres:5432/supply_chain_pilot
+      REDIS_URL: redis://redis:6379
+      SESSION_SECRET: dev-local-pilot-session-secret-change-in-prod
+      DEMO_AS_OF: 2026-12-15T07:20:00Z
+    ports:
+      - "4000:4000"
+    volumes:
+      - apidata:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ./apps/api
+    command: ["npm", "run", "worker"]
+    environment:
+      NODE_ENV: development
+      SQLITE_DB_PATH: /app/data/pilot.db
+      DATABASE_URL: postgresql://pilot:pilot_dev_password@postgres:5432/supply_chain_pilot
+      REDIS_URL: redis://redis:6379
+      DEMO_AS_OF: 2026-12-15T07:20:00Z
+    volumes:
+      - apidata:/app/data
+    depends_on:
+      - api
+
+  web:
+    build:
+      context: ./apps/web
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: http://localhost:4000
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  apidata:
