@@ -1,0 +1,104 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  command = "npm run build"
+  publish = "apps/web/dist"
+
+[build.environment]
+  NODE_VERSION = "24"
+
+# Explicit SPA routes so /api/* always reaches Netlify Server (netlify/server/index.ts)
+[[redirects]]
+  from = "/login"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/dashboard"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/organizations"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/exceptions/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/exceptions"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/approvals"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/procurement/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/procurement"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/suppliers/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/suppliers"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/inventory"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/warehouses"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/shipments/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/shipments"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/planning"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/imports"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/reports"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/profile"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/admin"
+  to = "/index.html"
+  status = 200

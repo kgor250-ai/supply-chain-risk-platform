@@ -8,4 +8,5 @@ data/
 *.db-wal
 .env
 .env.local
+.netlify/
 .DS_Store

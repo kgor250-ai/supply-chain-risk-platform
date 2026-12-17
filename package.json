@@ -17,5 +17,8 @@
     "typecheck": "npm --workspace=apps/api run typecheck && npm --workspace=apps/web run typecheck",
     "lint": "npm --workspace=apps/api run lint && npm --workspace=apps/web run lint",
     "test": "npm --workspace=apps/api run test && npm --workspace=apps/web run test"
+  },
+  "dependencies": {
+    "@netlify/server": "^0.2.1"
   }
 }
