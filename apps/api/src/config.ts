@@ -2,12 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, '../../../');
+const currentDir = import.meta.dirname
+  ? import.meta.dirname
+  : import.meta.url
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : process.cwd();
+
+const rootDir = path.resolve(currentDir, '../../../');
 const isNetlify = process.env.NETLIFY === 'true';
 
-const defaultMigrationsDir = path.resolve(__dirname, '../migrations');
-const fallbackMigrationsDir = path.resolve(process.cwd(), 'apps/api/migrations');
+const candidateMigrations = [
+  path.resolve(currentDir, '../migrations'),
+  path.resolve(process.cwd(), 'apps/api/migrations'),
+  path.resolve(currentDir, '../../apps/api/migrations'),
+];
+const migrationsDir = candidateMigrations.find((p) => fs.existsSync(p)) ?? candidateMigrations[1];
 
 export const config = {
   nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -29,5 +38,5 @@ export const config = {
   defaultCurrency: process.env.DEFAULT_CURRENCY ?? 'INR',
   demoAsOf: process.env.DEMO_AS_OF ?? '2026-12-15T07:20:00Z',
   enableDemoLogin: process.env.ENABLE_DEMO_LOGIN !== 'false',
-  migrationsDir: fs.existsSync(defaultMigrationsDir) ? defaultMigrationsDir : fallbackMigrationsDir,
+  migrationsDir,
 };

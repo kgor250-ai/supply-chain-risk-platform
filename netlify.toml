@@ -1,7 +1,7 @@
 "$schema" = "https://open-api.netlify.com/netlify.schema.json"
 
 [build]
-  command = "npm run build"
+  command = "npm --workspace=apps/web run build"
   publish = "apps/web/dist"
 
 [build.environment]

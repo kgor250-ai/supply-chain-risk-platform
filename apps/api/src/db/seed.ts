@@ -556,7 +556,7 @@ export function seedDatabase(db: DatabaseSync): { seeded: boolean; summary: Reco
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('seed.ts')) {
+if (import.meta.url && (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('seed.ts'))) {
   const db = getDb();
   const res = seedDatabase(db);
   console.log('Seed result:', JSON.stringify(res));
