@@ -2,29 +2,77 @@ import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent, type 
 import { apiRequest, ApiError, type SessionUser } from '../api/client';
 import { ErrorBanner } from '../components/StateViews';
 
+interface AuthProvidersInfo {
+  googleEnabled: boolean;
+  emailOtpEnabled: boolean;
+  emailProvider: 'GMAIL_API' | 'RESEND' | 'NONE';
+  demoLoginEnabled: boolean;
+}
+
 interface DemoAccount {
   email: string;
   display_name: string;
   role: string;
-  can_approve: number;
-  approval_limit_inr: number;
   site_codes: string;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function GoogleLogoSvg() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.28 14.29c-.24-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.09z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.09c.95-2.85 3.6-4.96 6.72-4.96z"
+      />
+    </svg>
+  );
+}
+
+function EyeToggleIcon({ visible }: { visible: boolean }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      {visible ? (
+        <>
+          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+          <line x1="1" y1="1" x2="23" y2="23" />
+        </>
+      ) : (
+        <>
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+          <circle cx="12" cy="12" r="3" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => void }) {
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
 
-  // Sign In state (Email + Password -> Email OTP -> Optional MFA)
-  const [email, setEmail] = useState('buyer@apex-pilot.local');
-  const [password, setPassword] = useState('PilotDemo!2026');
+  // Sign In state
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loginStage, setLoginStage] = useState<'credentials' | 'otp' | 'otp_only_email' | 'mfa'>('credentials');
   const [loginChallengeToken, setLoginChallengeToken] = useState('');
   const [mfaChallengeToken, setMfaChallengeToken] = useState('');
   const [mfaCode, setMfaCode] = useState('');
 
-  // Register state (Details + Password -> Email OTP verification)
+  // Register state
   const [regStage, setRegStage] = useState<'form' | 'otp'>('form');
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -32,12 +80,14 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
   const [regCompany, setRegCompany] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
 
-  // Forgot password state (Email -> Email OTP + New Password)
+  // Forgot password state
   const [resetStage, setResetStage] = useState<'email' | 'verify'>('email');
   const [resetEmail, setResetEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
 
   // Shared 6-digit OTP boxes + timer
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
@@ -46,27 +96,54 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
   const digitRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   const [loading, setLoading] = useState(false);
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [demoAccounts, setDemoAccounts] = useState<DemoAccount[]>([]);
-  const [dbWarning, setDbWarning] = useState<string | null>(null);
+  const [serviceUnavailable, setServiceUnavailable] = useState(false);
+  const [providers, setProviders] = useState<AuthProvidersInfo>({
+    googleEnabled: false,
+    emailOtpEnabled: false,
+    emailProvider: 'NONE',
+    demoLoginEnabled: false,
+  });
+  const [devSandboxAccounts, setDevSandboxAccounts] = useState<DemoAccount[]>([]);
 
   useEffect(() => {
-    apiRequest<{ status: string; code?: string; message?: string }>('/health')
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get('auth_error');
+    const mfaTok = params.get('mfa_challenge');
+    const mfaEmail = params.get('email');
+
+    if (authErr) {
+      setError(new Error(authErr));
+      window.history.replaceState({}, '', '/login');
+    } else if (mfaTok) {
+      setMfaChallengeToken(mfaTok);
+      if (mfaEmail) setEmail(mfaEmail);
+      setLoginStage('mfa');
+      setInfoMsg('Privileged account requires second-factor authenticator verification.');
+      window.history.replaceState({}, '', '/login');
+    }
+
+    apiRequest<{ status: string }>('/health')
       .then((h) => {
-        if (h.status !== 'ok') {
-          setDbWarning(h.message ?? 'Database dependency is not configured yet.');
-        }
+        if (h.status !== 'ok') setServiceUnavailable(true);
       })
-      .catch((err) => {
-        if (err instanceof ApiError && err.code === 'DATABASE_NOT_CONFIGURED') {
-          setDbWarning(err.message);
-        }
+      .catch(() => {
+        setServiceUnavailable(true);
       });
 
-    apiRequest<{ enabled: boolean; accounts: DemoAccount[] }>('/auth/demo-accounts')
-      .then((res) => {
-        if (res.enabled && res.accounts.length > 0) setDemoAccounts(res.accounts);
+    apiRequest<AuthProvidersInfo>('/auth/providers')
+      .then((p) => {
+        setProviders(p);
+        if (p.demoLoginEnabled) {
+          return apiRequest<{ enabled: boolean; accounts: DemoAccount[] }>('/auth/demo-accounts')
+            .then((d) => {
+              if (d.enabled && d.accounts.length > 0) setDevSandboxAccounts(d.accounts);
+            })
+            .catch(() => {});
+        }
+        return undefined;
       })
       .catch(() => {});
   }, []);
@@ -94,9 +171,19 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     setLoginStage('credentials');
     setRegStage('form');
     setResetStage('email');
-    if (nextMode === 'reset' && !resetEmail && email && !email.endsWith('@apex-pilot.local')) {
+    if (nextMode === 'reset' && !resetEmail && email) {
       setResetEmail(email);
     }
+  };
+
+  const handleGoogleSignIn = () => {
+    if (!providers.googleEnabled) {
+      setError(new Error('Google Sign-In is unavailable until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured.'));
+      return;
+    }
+    setError(null);
+    setGoogleRedirecting(true);
+    window.location.assign('/api/v1/auth/google/start');
   };
 
   const handleDigitChange = (index: number, raw: string) => {
@@ -160,13 +247,12 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     }
   };
 
-  // Sign In Step 1: Email + Password -> sends OTP to email (or logs in directly for synthetic demo personas)
   const submitSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
     if (!EMAIL_RE.test(email.trim())) {
-      setError(new Error('Enter a valid email address.'));
+      setError(new Error('Enter a valid work email address.'));
       return;
     }
     if (!password) {
@@ -209,20 +295,19 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
         onSuccess(res.user);
       }
     } catch (err) {
-      setError(err);
+      setError(err instanceof ApiError ? err : new Error('Unable to complete sign in.'));
     } finally {
       setLoading(false);
     }
   };
 
-  // Sign In Step 2: Verify Email OTP sent after Email+Password check
   const verifySignInOtp = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
     const code = otpDigits.join('');
     if (!/^\d{6}$/.test(code)) {
-      setError(new Error('Enter the 6-digit OTP sent to your email.'));
+      setError(new Error('Enter the 6-digit verification code sent to your email.'));
       return;
     }
 
@@ -266,7 +351,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     setError(null);
     setInfoMsg(null);
     if (!EMAIL_RE.test(email.trim())) {
-      setError(new Error('Enter a valid email address.'));
+      setError(new Error('Enter a valid work email address.'));
       return;
     }
     setLoading(true);
@@ -310,7 +395,6 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     }
   };
 
-  // Register Step 1: Details + Password -> sends OTP to Email
   const submitRegister = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -320,7 +404,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
       return;
     }
     if (!EMAIL_RE.test(regEmail.trim())) {
-      setError(new Error('Enter a valid email address.'));
+      setError(new Error('Enter a valid work email address.'));
       return;
     }
     if (regPassword.length < 8) {
@@ -328,7 +412,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
       return;
     }
     if (regPassword !== regConfirmPassword) {
-      setError(new Error('Password and confirmation password do not match.'));
+      setError(new Error('Passwords do not match.'));
       return;
     }
 
@@ -360,7 +444,6 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     }
   };
 
-  // Register Step 2: Verify Email OTP -> enters 7-Step Onboarding
   const verifyRegisterOtp = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -383,13 +466,12 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     }
   };
 
-  // Forgot Password Step 1 & Step 2 via Email OTP
   const sendResetOtp = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
     if (!EMAIL_RE.test(resetEmail.trim())) {
-      setError(new Error('Enter your account email address.'));
+      setError(new Error('Enter your registered email address.'));
       return;
     }
     setLoading(true);
@@ -416,7 +498,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     setError(null);
     const code = otpDigits.join('');
     if (!/^\d{6}$/.test(code)) {
-      setError(new Error('Enter the 6-digit OTP sent to your email.'));
+      setError(new Error('Enter the 6-digit verification code sent to your email.'));
       return;
     }
     if (newPassword.length < 8) {
@@ -458,7 +540,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
 
   const renderOtpInputBoxes = (targetEmail: string, purpose: 'AUTH' | 'REGISTER' | 'LOGIN_2FA' | 'PASSWORD_RESET') => (
     <div className="field">
-      <label htmlFor="otp-digit-0">6-Digit Email Verification OTP *</label>
+      <label htmlFor="otp-digit-0">6-Digit Email Verification Code *</label>
       <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between' }}>
         {otpDigits.map((d, idx) => (
           <input
@@ -469,6 +551,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
             }}
             type="text"
             inputMode="numeric"
+            autoComplete="one-time-code"
             maxLength={1}
             className="input mono"
             style={{
@@ -487,8 +570,8 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           />
         ))}
       </div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
-        <span>{expiresLeft > 0 ? `Expires in ${formatTimer(expiresLeft)}` : 'OTP expired — resend below'}</span>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
+        <span>{expiresLeft > 0 ? `Code expires in ${formatTimer(expiresLeft)}` : 'Code expired — request a new OTP'}</span>
         <button
           type="button"
           className="btn btn-sm"
@@ -512,52 +595,82 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
         padding: 20,
       }}
     >
-      <div
-        style={{
-          width: 'min(1040px, 100%)',
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))',
-          gap: 20,
-          alignItems: 'stretch',
-        }}
-      >
-        <div className="card" style={{ padding: 28, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ width: 'min(480px, 100%)', display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div className="card" style={{ padding: 28, display: 'flex', flexDirection: 'column', gap: 16, boxShadow: '0 20px 45px rgba(15, 23, 42, 0.35)' }}>
           <div>
-            <span className="badge badge-teal">V3.0 Enterprise Supply Chain &amp; Risk Platform</span>
-            <h1 style={{ margin: '10px 0 4px 0', fontSize: 22 }}>Apex Supply Chain Control Tower</h1>
+            <span className="badge badge-teal">Apex Supply Chain Control Tower</span>
+            <h1 style={{ margin: '10px 0 4px 0', fontSize: 22 }}>
+              {mode === 'login' ? 'Sign in to your workspace' : mode === 'register' ? 'Create an enterprise account' : 'Reset your password'}
+            </h1>
             <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 13 }}>
-              Centralized multi-tenant platform with Email + Password verification &amp; 6-digit Email OTP security.
+              Multi-tenant supply chain risk intelligence &amp; decision governance.
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className={`btn btn-sm ${mode === 'login' ? 'btn-primary' : ''}`} onClick={() => switchMode('login')}>
-              Sign In
-            </button>
-            <button type="button" className={`btn btn-sm ${mode === 'register' ? 'btn-primary' : ''}`} onClick={() => switchMode('register')}>
-              Register
-            </button>
-            <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
-              Forgot Password
-            </button>
-          </div>
-
-          {dbWarning && (
+          {serviceUnavailable && (
             <div className="banner banner-warn">
-              <div>
-                <strong>Setup Pending:</strong> {dbWarning}
-              </div>
+              Authentication service is temporarily unavailable. Please try again shortly or contact your administrator.
             </div>
           )}
 
           <ErrorBanner error={error} />
           {infoMsg && <div className="banner banner-ok">{infoMsg}</div>}
 
-          {/* TAB 1: SIGN IN */}
+          {/* Primary SSO: Continue with Google */}
+          {mode !== 'reset' && loginStage !== 'mfa' && loginStage !== 'otp' && regStage !== 'otp' && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={handleGoogleSignIn}
+                disabled={loading || googleRedirecting || !providers.googleEnabled}
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  gap: 10,
+                  height: 42,
+                  fontWeight: 600,
+                  background: '#ffffff',
+                  color: '#0f172a',
+                  borderColor: 'var(--border-strong)',
+                }}
+              >
+                <GoogleLogoSvg />
+                <span>
+                  {googleRedirecting
+                    ? 'Redirecting to Google...'
+                    : providers.googleEnabled
+                      ? 'Continue with Google'
+                      : 'Continue with Google (Setup Required)'}
+                </span>
+              </button>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, color: 'var(--text-muted)', fontSize: 12 }}>
+                <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+                <span>or continue with email</span>
+                <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+              </div>
+            </>
+          )}
+
+          {/* Mode Tabs */}
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" className={`btn btn-sm ${mode === 'login' ? 'btn-primary' : ''}`} onClick={() => switchMode('login')}>
+              Sign In
+            </button>
+            <button type="button" className={`btn btn-sm ${mode === 'register' ? 'btn-primary' : ''}`} onClick={() => switchMode('register')}>
+              Create Account
+            </button>
+            <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
+              Forgot Password
+            </button>
+          </div>
+
+          {/* SIGN IN: EMAIL + PASSWORD -> EMAIL OTP */}
           {mode === 'login' && loginStage === 'credentials' && (
             <form onSubmit={submitSignIn} className="form-grid" noValidate>
               <div className="field">
-                <label htmlFor="login-email">Email Address *</label>
+                <label htmlFor="login-email">Work Email Address *</label>
                 <input
                   id="login-email"
                   type="email"
@@ -569,39 +682,64 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   required
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="login-password">Password *</label>
-                <input
-                  id="login-password"
-                  type="password"
-                  className="input"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  required
-                />
+                <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    className="input"
+                    style={{ width: '100%', paddingRight: 40 }}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((v) => !v)}
+                    style={{
+                      position: 'absolute',
+                      right: 8,
+                      background: 'transparent',
+                      border: 'none',
+                      cursor: 'pointer',
+                      color: 'var(--text-muted)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: 4,
+                    }}
+                  >
+                    <EyeToggleIcon visible={showPassword} />
+                  </button>
+                </div>
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  For registered accounts, a 6-digit OTP will be sent to your email after password verification.
+                  A 6-digit verification code will be sent to your inbox after password check.
                 </span>
               </div>
+
               <button type="submit" className="btn btn-primary" disabled={loading}>
                 {loading ? 'Verifying & Sending OTP...' : 'Sign In'}
               </button>
+
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
                   setError(null);
                   setInfoMsg(null);
-                  if (email === 'buyer@apex-pilot.local') setEmail('');
                   setLoginStage('otp_only_email');
                 }}
               >
-                Or Sign In with Email OTP Only (No Password)
+                Sign In with Email OTP (No Password)
               </button>
             </form>
           )}
 
+          {/* SIGN IN: PASSWORDLESS EMAIL OTP */}
           {mode === 'login' && loginStage === 'otp_only_email' && (
             <form onSubmit={requestPasswordlessOtp} className="form-grid" noValidate>
               <div className="field">
@@ -622,17 +760,18 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   Back
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={loading} style={{ flex: 1 }}>
-                  {loading ? 'Sending OTP...' : 'Send OTP to Email'}
+                  {loading ? 'Sending OTP...' : 'Send 6-Digit Email OTP'}
                 </button>
               </div>
             </form>
           )}
 
+          {/* SIGN IN: OTP CHALLENGE */}
           {mode === 'login' && loginStage === 'otp' && (
             <form onSubmit={verifySignInOtp} className="form-grid">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
                 <span>
-                  OTP sent to <strong className="mono">{email}</strong>
+                  Code sent to <strong className="mono">{email}</strong>
                 </span>
                 <button
                   type="button"
@@ -648,15 +787,16 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
               </div>
               {renderOtpInputBoxes(email, loginChallengeToken ? 'LOGIN_2FA' : 'AUTH')}
               <button type="submit" className="btn btn-primary" disabled={loading || expiresLeft === 0}>
-                {loading ? 'Verifying OTP...' : 'Verify OTP & Sign In'}
+                {loading ? 'Verifying Code...' : 'Verify OTP & Sign In'}
               </button>
             </form>
           )}
 
+          {/* PRIVILEGED ACCOUNT MFA */}
           {mode === 'login' && loginStage === 'mfa' && (
             <form onSubmit={submitMfa} className="form-grid">
               <div className="field">
-                <label htmlFor="login-mfa">Privileged Account Authenticator Code</label>
+                <label htmlFor="login-mfa">Privileged Account Authenticator Code *</label>
                 <input
                   id="login-mfa"
                   className="input mono"
@@ -667,13 +807,18 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   required
                 />
               </div>
-              <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? 'Completing Sign In...' : 'Complete Sign In'}
-              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn" onClick={() => switchMode('login')}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={loading} style={{ flex: 1 }}>
+                  {loading ? 'Completing Sign In...' : 'Verify MFA & Sign In'}
+                </button>
+              </div>
             </form>
           )}
 
-          {/* TAB 2: REGISTER (Sends OTP to Email) */}
+          {/* CREATE ACCOUNT */}
           {mode === 'register' && regStage === 'form' && (
             <form onSubmit={submitRegister} className="form-grid" noValidate>
               <div className="two-col">
@@ -692,22 +837,49 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   <input id="reg-phone" className="input" value={regPhone} onChange={(e) => setRegPhone(e.target.value)} placeholder="+91-98XXXXXXXX" />
                 </div>
                 <div className="field">
-                  <label htmlFor="reg-comp">Company / Organization</label>
+                  <label htmlFor="reg-comp">Organization Name</label>
                   <input id="reg-comp" className="input" value={regCompany} onChange={(e) => setRegCompany(e.target.value)} placeholder="Company name" />
                 </div>
               </div>
               <div className="two-col">
                 <div className="field">
                   <label htmlFor="reg-pass">Password (min 8 chars) *</label>
-                  <input id="reg-pass" type="password" className="input" value={regPassword} onChange={(e) => setRegPassword(e.target.value)} required minLength={8} />
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      id="reg-pass"
+                      type={showRegPassword ? 'text' : 'password'}
+                      className="input"
+                      style={{ width: '100%', paddingRight: 36 }}
+                      value={regPassword}
+                      onChange={(e) => setRegPassword(e.target.value)}
+                      required
+                      minLength={8}
+                    />
+                    <button
+                      type="button"
+                      aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowRegPassword((v) => !v)}
+                      style={{ position: 'absolute', right: 6, background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 4 }}
+                    >
+                      <EyeToggleIcon visible={showRegPassword} />
+                    </button>
+                  </div>
                 </div>
                 <div className="field">
                   <label htmlFor="reg-pass2">Confirm Password *</label>
-                  <input id="reg-pass2" type="password" className="input" value={regConfirmPassword} onChange={(e) => setRegConfirmPassword(e.target.value)} required minLength={8} />
+                  <input
+                    id="reg-pass2"
+                    type={showRegPassword ? 'text' : 'password'}
+                    className="input"
+                    value={regConfirmPassword}
+                    onChange={(e) => setRegConfirmPassword(e.target.value)}
+                    required
+                    minLength={8}
+                  />
                 </div>
               </div>
               <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? 'Sending Verification OTP...' : 'Register & Send Email OTP'}
+                {loading ? 'Sending Verification OTP...' : 'Create Account & Verify Email'}
               </button>
             </form>
           )}
@@ -724,16 +896,16 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
               </div>
               {renderOtpInputBoxes(regEmail, 'REGISTER')}
               <button type="submit" className="btn btn-primary" disabled={loading || expiresLeft === 0}>
-                {loading ? 'Verifying & Launching Onboarding...' : 'Verify Email & Continue'}
+                {loading ? 'Verifying & Starting Onboarding...' : 'Verify Email & Continue'}
               </button>
             </form>
           )}
 
-          {/* TAB 3: FORGOT PASSWORD (VIA EMAIL OTP) */}
+          {/* FORGOT PASSWORD & RESET */}
           {mode === 'reset' && resetStage === 'email' && (
             <form onSubmit={sendResetOtp} className="form-grid">
               <div className="field">
-                <label htmlFor="reset-email">Account Email *</label>
+                <label htmlFor="reset-email">Registered Email *</label>
                 <input
                   id="reset-email"
                   type="email"
@@ -745,7 +917,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                 />
               </div>
               <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? 'Sending OTP...' : 'Send Reset OTP to Email'}
+                {loading ? 'Sending OTP...' : 'Send Password Reset OTP'}
               </button>
             </form>
           )}
@@ -756,11 +928,38 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
               <div className="two-col">
                 <div className="field">
                   <label htmlFor="reset-pw">New Password *</label>
-                  <input id="reset-pw" type="password" className="input" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required minLength={8} />
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      id="reset-pw"
+                      type={showResetPassword ? 'text' : 'password'}
+                      className="input"
+                      style={{ width: '100%', paddingRight: 36 }}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      required
+                      minLength={8}
+                    />
+                    <button
+                      type="button"
+                      aria-label={showResetPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowResetPassword((v) => !v)}
+                      style={{ position: 'absolute', right: 6, background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 4 }}
+                    >
+                      <EyeToggleIcon visible={showResetPassword} />
+                    </button>
+                  </div>
                 </div>
                 <div className="field">
                   <label htmlFor="reset-pw2">Confirm New Password *</label>
-                  <input id="reset-pw2" type="password" className="input" value={confirmNewPassword} onChange={(e) => setConfirmNewPassword(e.target.value)} required minLength={8} />
+                  <input
+                    id="reset-pw2"
+                    type={showResetPassword ? 'text' : 'password'}
+                    className="input"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    required
+                    minLength={8}
+                  />
                 </div>
               </div>
               <button type="submit" className="btn btn-primary" disabled={loading || expiresLeft === 0}>
@@ -769,58 +968,38 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
             </form>
           )}
 
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
-            Default pilot password for seeded demo accounts: <span className="mono">PilotDemo!2026</span>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span>Single-use OTP expires in 5 min</span>
+            <span>Organization-isolated RBAC</span>
           </div>
         </div>
 
-        <div className="card" style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: 15 }}>Seeded V1.0 &amp; Pilot Personas (Demo Only)</h2>
-            <p style={{ margin: '2px 0 0 0', fontSize: 12, color: 'var(--text-muted)' }}>
-              Click any seeded persona to populate credentials for role &amp; site-scope testing. Registered users stay isolated in their own organizations.
-            </p>
-          </div>
-          {demoAccounts.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 480, overflowY: 'auto' }}>
-              {demoAccounts.map((acc) => (
+        {/* Rendered ONLY in isolated non-production local development when backend explicitly enables demo sandbox */}
+        {providers.demoLoginEnabled && devSandboxAccounts.length > 0 && (
+          <details className="card" style={{ padding: '12px 18px' }}>
+            <summary style={{ cursor: 'pointer', fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+              Local Development Sandbox Personas ({devSandboxAccounts.length})
+            </summary>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10, maxHeight: 220, overflowY: 'auto' }}>
+              {devSandboxAccounts.map((acc) => (
                 <button
                   key={acc.email}
                   type="button"
-                  className="btn"
-                  style={{
-                    justifyContent: 'space-between',
-                    textAlign: 'left',
-                    padding: '8px 10px',
-                    background: email === acc.email ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    borderColor: email === acc.email ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                  }}
+                  className="btn btn-sm"
+                  style={{ justifyContent: 'space-between', textAlign: 'left' }}
                   onClick={() => {
                     setEmail(acc.email);
-                    setPassword('PilotDemo!2026');
-                    setLoginStage('credentials');
                     setMode('login');
-                    setError(null);
+                    setLoginStage('credentials');
                   }}
                 >
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 12.5 }}>{acc.display_name}</div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {acc.email} · Sites: {acc.site_codes || 'None'}
-                    </div>
-                  </div>
+                  <span>{acc.display_name} ({acc.email})</span>
                   <span className="badge badge-low">{acc.role}</span>
                 </button>
               ))}
             </div>
-          ) : (
-            <div style={{ padding: 14, borderRadius: 8, background: 'var(--bg-canvas)', border: '1px solid var(--border-subtle)', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              {dbWarning
-                ? 'Demo personas and Email OTP authentication activate automatically once Neon PostgreSQL DATABASE_URL is connected in Vercel Environment Variables.'
-                : 'Demo quick-login personas are disabled in this environment.'}
-            </div>
-          )}
-        </div>
+          </details>
+        )}
       </div>
     </div>
   );

@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import type { DbClient } from '../db/client.js';
 import { queryReadOnlyAssistant, SUPPORTED_ASSISTANT_QUERIES } from '../domain/assistant.js';
 import { recordAuditEvent } from '../domain/audit.js';
+import { sendSecurityNotificationEmail } from '../services/email.js';
 import {
   generateBaselineForecast,
   getForecastRunDetail,
@@ -377,6 +378,27 @@ export function registerIntelligenceRoutes(app: FastifyInstance, db: DbClient) {
         details: { targetUserId: mem.user_id, reason: body.reason?.trim() || null },
       });
     });
+
+    const targetUser = await db.queryOne<{ email: string }>('SELECT email FROM users WHERE id = ?', [mem.user_id]);
+    if (targetUser?.email) {
+      void sendSecurityNotificationEmail({
+        db,
+        to: targetUser.email,
+        title:
+          body.decision === 'APPROVE'
+            ? 'Account & Organization Membership Activated'
+            : `Membership ${body.decision === 'REJECT' ? 'Rejected' : 'Suspended'}`,
+        subject:
+          body.decision === 'APPROVE'
+            ? 'Your Apex Supply Chain Account Is Now Active'
+            : 'Security Notice: Organization Membership Status Updated',
+        bodyHtml:
+          body.decision === 'APPROVE'
+            ? `<p>Your organization membership (${mem.role}) has been approved and activated by an administrator.</p><p>You may now sign in to access your authorized workspace.</p>`
+            : `<p>Your organization membership request was ${body.decision === 'REJECT' ? 'rejected' : 'suspended'} by an administrator.${body.reason ? ` Reason: <em>${body.reason}</em>` : ''}</p>`,
+        purpose: body.decision === 'APPROVE' ? 'ACCOUNT_ACTIVATION' : 'SECURITY_ALERT',
+      });
+    }
 
     return { ok: true, membershipId: id, status: nextMemStatus, approvalStatus: nextUserApproval };
   });

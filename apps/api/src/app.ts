@@ -10,6 +10,8 @@ import { seedDatabase } from './db/seed.js';
 import { registerRealtimeClient } from './domain/realtime.js';
 import { AppError } from './domain/types.js';
 import { loadSessionContext, SESSION_COOKIE_NAME, validateSessionToken } from './auth/session.js';
+import { isGoogleOAuthConfigured } from './auth/google.js';
+import { getActiveEmailProvider, isAnyEmailProviderConfigured } from './services/email.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerControlTowerRoutes } from './routes/controlTower.js';
 import { registerIntelligenceRoutes } from './routes/intelligence.js';
@@ -76,9 +78,11 @@ export async function buildApp(customDb?: DbClient): Promise<FastifyInstance> {
       return {
         status: 'ok',
         service: 'supply-chain-pilot-api',
-        version: '3.0.0',
+        version: '3.1.0',
         dialect: db.dialect,
-        emailConfigured: Boolean(config.resendApiKey),
+        emailConfigured: isAnyEmailProviderConfigured(),
+        emailProvider: getActiveEmailProvider(),
+        googleOAuthConfigured: isGoogleOAuthConfigured(),
         asOf: config.demoAsOf,
       };
     } catch {

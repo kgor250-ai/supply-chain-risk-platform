@@ -42,6 +42,17 @@ const pgMigrationsDir = candidatePgMigrations.find((p) => fs.existsSync(p)) ?? c
 const nodeEnv = process.env.NODE_ENV ?? 'development';
 const isProduction = isServerlessRuntime || nodeEnv === 'production';
 
+const appUrl = (
+  process.env.APP_URL ??
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : 'http://localhost:5173')
+)
+  .trim()
+  .replace(/\/+$/, '');
+
 export const config = {
   nodeEnv,
   isProduction,
@@ -49,6 +60,7 @@ export const config = {
   isServerlessRuntime,
   port: Number(process.env.PORT ?? 4000),
   webOrigin: isServerlessRuntime ? true : (process.env.WEB_ORIGIN ?? 'http://localhost:5173'),
+  appUrl,
   databaseUrl: (process.env.DATABASE_URL ?? '').trim(),
   sqliteDbPath: process.env.SQLITE_DB_PATH
     ? path.resolve(process.env.SQLITE_DB_PATH)
@@ -58,9 +70,17 @@ export const config = {
     : isServerlessRuntime
       ? '/tmp/storage'
       : path.join(rootDir, 'data', 'storage'),
-  sessionSecret: process.env.AUTH_SECRET ?? process.env.SESSION_SECRET ?? 'dev-local-pilot-session-secret-change-in-prod',
-  otpSecret: process.env.OTP_SECRET ?? process.env.AUTH_SECRET ?? process.env.SESSION_SECRET ?? 'dev-local-pilot-otp-secret-change-in-prod',
+  sessionSecret: process.env.SESSION_SECRET ?? process.env.AUTH_SECRET ?? 'dev-local-pilot-session-secret-change-in-prod',
+  otpSecret: process.env.OTP_SECRET ?? process.env.SESSION_SECRET ?? process.env.AUTH_SECRET ?? 'dev-local-pilot-otp-secret-change-in-prod',
   privilegedMfaCode: (process.env.PRIVILEGED_MFA_CODE ?? '123456').trim(),
+  googleClientId: (process.env.GOOGLE_CLIENT_ID ?? '').trim(),
+  googleClientSecret: (process.env.GOOGLE_CLIENT_SECRET ?? '').trim(),
+  googleRedirectUri: (process.env.GOOGLE_REDIRECT_URI ?? `${appUrl}/api/v1/auth/google/callback`).trim(),
+  gmailClientId: (process.env.GMAIL_CLIENT_ID ?? '').trim(),
+  gmailClientSecret: (process.env.GMAIL_CLIENT_SECRET ?? '').trim(),
+  gmailRefreshToken: (process.env.GMAIL_REFRESH_TOKEN ?? '').trim(),
+  gmailSenderEmail: (process.env.GMAIL_SENDER_EMAIL ?? process.env.EMAIL_FROM ?? '').trim(),
+  emailProvider: (process.env.EMAIL_PROVIDER ?? 'auto').trim().toLowerCase(),
   resendApiKey: (process.env.RESEND_API_KEY ?? '').trim(),
   emailFrom: (process.env.EMAIL_FROM ?? '').trim(),
   supportEmail: (process.env.SUPPORT_EMAIL ?? 'support@apex-supplychain.example').trim(),
@@ -68,7 +88,10 @@ export const config = {
   defaultTimezone: process.env.DEFAULT_TIMEZONE ?? 'Asia/Kolkata',
   defaultCurrency: process.env.DEFAULT_CURRENCY ?? 'INR',
   demoAsOf: process.env.DEMO_AS_OF ?? '2026-12-15T07:20:00Z',
-  enableDemoLogin: process.env.ENABLE_DEMO_LOGIN !== 'false',
+  // Demo authentication is strictly restricted to isolated development/test environments
+  enableDemoLogin:
+    (!isProduction && process.env.ENABLE_DEMO_LOGIN !== 'false') ||
+    process.env.ALLOW_ISOLATED_DEMO_SANDBOX === 'true',
   migrationsDir,
   pgMigrationsDir,
 };

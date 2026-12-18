@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import {
+  consumeOAuthState,
+  createGoogleAuthorizationUrl,
+  exchangeGoogleAuthorizationCode,
+  isGoogleOAuthConfigured,
+  resolveGoogleAuthenticatedUser,
+  verifyGoogleIdToken,
+} from '../auth/google.js';
 import { requestEmailOtp, verifyEmailOtp } from '../auth/otp.js';
 import {
   authenticateRequest,
@@ -20,9 +28,27 @@ import { config } from '../config.js';
 import type { DbClient } from '../db/client.js';
 import { recordAuditEvent } from '../domain/audit.js';
 import { AppError } from '../domain/types.js';
+import {
+  getActiveEmailProvider,
+  isAnyEmailProviderConfigured,
+  sendSecurityNotificationEmail,
+} from '../services/email.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[+0-9\-\s()]{7,20}$/;
+const OAUTH_STATE_COOKIE = 'sc_oauth_state';
+
+function resolveGoogleRedirectUri(req: { headers: Record<string, unknown> }): string {
+  if (process.env.GOOGLE_REDIRECT_URI?.trim()) {
+    return process.env.GOOGLE_REDIRECT_URI.trim();
+  }
+  const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '');
+  const proto = String(req.headers['x-forwarded-proto'] ?? (config.cookieSecure ? 'https' : 'http')).split(',')[0].trim();
+  if (host && !config.appUrl.includes(host) && host.includes('localhost')) {
+    return `${proto}://${host}/api/v1/auth/google/callback`;
+  }
+  return config.googleRedirectUri;
+}
 
 function setSessionCookie(
   reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown },
@@ -38,6 +64,120 @@ function setSessionCookie(
 }
 
 export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
+  app.get('/api/v1/auth/providers', async () => ({
+    googleEnabled: isGoogleOAuthConfigured(),
+    emailOtpEnabled: isAnyEmailProviderConfigured(),
+    emailProvider: getActiveEmailProvider(),
+    demoLoginEnabled: config.enableDemoLogin,
+  }));
+
+  // Google OAuth 2.0 + OIDC + PKCE Authorization Redirect
+  app.get('/api/v1/auth/google/start', async (req, reply) => {
+    const redirectUri = resolveGoogleRedirectUri(req);
+    const { url, stateCookieValue } = await createGoogleAuthorizationUrl(db, {
+      redirectUri,
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
+      redirectAfter: '/',
+    });
+    reply.setCookie(OAUTH_STATE_COOKIE, stateCookieValue, {
+      path: '/api/v1/auth/google',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: config.cookieSecure,
+      maxAge: 600,
+    });
+    reply.redirect(url, 302);
+  });
+
+  // Google OAuth 2.0 Callback -> exchanges code, verifies OIDC ID token & nonce, resolves tenant-isolated user
+  app.get('/api/v1/auth/google/callback', async (req, reply) => {
+    const query = (req.query ?? {}) as { code?: string; state?: string; error?: string; error_description?: string };
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+    const clearOAuthCookie = () =>
+      reply.clearCookie(OAUTH_STATE_COOKIE, { path: '/api/v1/auth/google' });
+
+    if (query.error) {
+      clearOAuthCookie();
+      const reason = query.error === 'access_denied' ? 'Google sign-in was cancelled.' : query.error_description || query.error;
+      return reply.redirect(`/login?auth_error=${encodeURIComponent(reason)}`, 302);
+    }
+
+    if (!query.code || !query.state) {
+      clearOAuthCookie();
+      return reply.redirect('/login?auth_error=Invalid+Google+OAuth+callback+parameters.', 302);
+    }
+
+    try {
+      const stateCookieHash = (req.cookies as Record<string, string | undefined> | undefined)?.[OAUTH_STATE_COOKIE];
+      const { nonce, codeVerifier } = await consumeOAuthState(db, {
+        state: query.state,
+        stateCookieHash,
+      });
+
+      const redirectUri = resolveGoogleRedirectUri(req);
+      const tokens = await exchangeGoogleAuthorizationCode({
+        code: query.code,
+        codeVerifier,
+        redirectUri,
+      });
+      const claims = await verifyGoogleIdToken({
+        idToken: tokens.id_token,
+        expectedNonce: nonce,
+      });
+
+      const { user } = await resolveGoogleAuthenticatedUser(db, claims, { ip, ua });
+      const result = (await completeUserSession(db, reply, req, user, {
+        ip,
+        ua,
+        now: new Date().toISOString(),
+        loginReason: 'Signed in via Google OAuth 2.0',
+      })) as {
+        user?: { onboardingRequired?: boolean };
+        mfaRequired?: boolean;
+        challengeToken?: string;
+      };
+
+      clearOAuthCookie();
+      if (result.mfaRequired && result.challengeToken) {
+        return reply.redirect(
+          `/login?mfa_challenge=${encodeURIComponent(result.challengeToken)}&email=${encodeURIComponent(user.email)}`,
+          302
+        );
+      }
+
+      const target = result.user?.onboardingRequired ? '/onboarding' : '/';
+      return reply.redirect(target, 302);
+    } catch (err) {
+      clearOAuthCookie();
+      const msg = err instanceof AppError ? err.message : 'Google sign-in failed. Please try again.';
+      return reply.redirect(`/login?auth_error=${encodeURIComponent(msg)}`, 302);
+    }
+  });
+
+  // Direct backend Google ID token verification endpoint
+  app.post('/api/v1/auth/google/token', async (req, reply) => {
+    const body = (req.body ?? {}) as { idToken?: string; nonce?: string; mfaCode?: string };
+    if (!body.idToken?.trim()) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Google idToken is required.');
+    }
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+    const claims = await verifyGoogleIdToken({
+      idToken: body.idToken.trim(),
+      expectedNonce: body.nonce,
+    });
+    const { user } = await resolveGoogleAuthenticatedUser(db, claims, { ip, ua });
+    return completeUserSession(db, reply, req, user, {
+      ip,
+      ua,
+      now: new Date().toISOString(),
+      mfaCode: body.mfaCode,
+      loginReason: 'Signed in via Google ID Token',
+    });
+  });
+
   app.get('/api/v1/auth/demo-accounts', async () => {
     if (!config.enableDemoLogin) {
       return { enabled: false, accounts: [] };
@@ -448,7 +588,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
       ipAddress: req.ip ?? 'local',
       userAgent: String(req.headers['user-agent'] ?? 'web'),
     });
-    const user = await db.queryOne<{ id: string }>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
+    const user = await db.queryOne<{ id: string; email: string }>('SELECT id, email FROM users WHERE LOWER(email) = ?', [email]);
     if (!user) throw new AppError(404, 'NOT_FOUND', 'No account found for this email.');
     const now = new Date().toISOString();
     await db.execute('UPDATE users SET password_hash = ?, email_verified = 1, updated_at = ? WHERE id = ?', [
@@ -457,6 +597,14 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
       user.id,
     ]);
     await revokeAllUserSessions(db, user.id);
+    void sendSecurityNotificationEmail({
+      db,
+      to: user.email,
+      title: 'Password Reset Confirmation',
+      subject: 'Your Apex Supply Chain Password Was Reset',
+      bodyHtml: `<p>Your password was updated on <strong>${now}</strong> via verified Email OTP.</p><p>All previous sessions have been revoked. If you did not authorize this change, contact your administrator immediately.</p>`,
+      purpose: 'PASSWORD_RESET_CONFIRMATION',
+    });
     return { ok: true, message: 'Password updated successfully. You can now sign in.' };
   });
 
@@ -684,6 +832,23 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
         outcome: 'SUCCESS',
       });
     });
+    const targetUser = await db.queryOne<{ email: string }>('SELECT email FROM users WHERE id = ?', [id]);
+    if (targetUser?.email) {
+      void sendSecurityNotificationEmail({
+        db,
+        to: targetUser.email,
+        title: body.status === 'ACTIVE' ? 'Account Activated' : 'Account Access Suspended',
+        subject:
+          body.status === 'ACTIVE'
+            ? 'Your Apex Supply Chain Account Has Been Activated'
+            : 'Security Notice: Your Account Access Was Suspended',
+        bodyHtml:
+          body.status === 'ACTIVE'
+            ? `<p>An administrator has activated your Apex Supply Chain Control Tower membership.</p><p>You may now sign in with your verified credentials.</p>`
+            : `<p>Your Apex Supply Chain Control Tower access was suspended by an administrator. Contact support for assistance.</p>`,
+        purpose: body.status === 'ACTIVE' ? 'ACCOUNT_ACTIVATION' : 'SECURITY_ALERT',
+      });
+    }
     return { ok: true };
   });
 
@@ -826,7 +991,11 @@ async function completeUserSession(
     throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}. Contact platform administration.`);
   }
 
-  await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [meta.now, user.id]);
+  await db.execute('UPDATE users SET email_verified = 1, last_login_at = ?, updated_at = ? WHERE id = ?', [
+    meta.now,
+    meta.now,
+    user.id,
+  ]);
 
   const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
     `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,

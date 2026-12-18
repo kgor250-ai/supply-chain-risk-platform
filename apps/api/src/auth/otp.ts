@@ -169,7 +169,13 @@ export async function requestEmailOtp(
     );
   });
 
-  const delivery = await sendOtpEmail({ to: email, otp, expiresMinutes: 5 });
+  const delivery = await sendOtpEmail({
+    db,
+    to: email,
+    otp,
+    expiresMinutes: 5,
+    purpose: params.purpose ?? 'AUTH',
+  });
 
   if (!delivery.delivered) {
     await db.execute('UPDATE email_otps SET invalidated_at = ? WHERE id = ?', [new Date().toISOString(), otpId]);
@@ -185,9 +191,21 @@ export async function requestEmailOtp(
       userId: existingUser?.id ?? null,
       orgId: existingUser?.org_id ?? null,
     });
+    const statusCode =
+      delivery.status === 'PROVIDER_NOT_CONFIGURED' || delivery.status === 'TOKEN_REVOKED'
+        ? 503
+        : delivery.status === 'QUOTA_EXCEEDED'
+          ? 429
+          : 502;
     throw new AppError(
-      delivery.status === 'PROVIDER_NOT_CONFIGURED' ? 503 : 502,
-      delivery.status === 'PROVIDER_NOT_CONFIGURED' ? 'EMAIL_PROVIDER_NOT_CONFIGURED' : 'EMAIL_DELIVERY_FAILED',
+      statusCode,
+      delivery.status === 'PROVIDER_NOT_CONFIGURED'
+        ? 'EMAIL_PROVIDER_NOT_CONFIGURED'
+        : delivery.status === 'TOKEN_REVOKED'
+          ? 'EMAIL_TOKEN_REVOKED'
+          : delivery.status === 'QUOTA_EXCEEDED'
+            ? 'EMAIL_QUOTA_EXCEEDED'
+            : 'EMAIL_DELIVERY_FAILED',
       delivery.error ?? 'Unable to deliver verification email.'
     );
   }
