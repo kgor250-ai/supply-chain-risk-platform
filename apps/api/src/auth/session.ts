@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.js';
+import type { DbClient } from '../db/client.js';
 import type { Capability, PermissionMatrixRow, Role, UserSessionContext } from '../domain/types.js';
 import { AppError } from '../domain/types.js';
 
@@ -13,6 +13,7 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
+  if (!stored || stored.startsWith('!')) return false;
   const parts = stored.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
@@ -23,6 +24,7 @@ export function verifyPassword(password: string, stored: string): boolean {
 }
 
 interface SessionPayload {
+  sid: string;
   userId: string;
   orgId: string;
   csrfToken: string;
@@ -33,23 +35,62 @@ function signPayload(data: string): string {
   return crypto.createHmac('sha256', config.sessionSecret).update(data).digest('base64url');
 }
 
-export function createSessionToken(userId: string, orgId: string): {
-  token: string;
-  csrfToken: string;
-} {
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export async function createDbSession(
+  db: DbClient,
+  params: {
+    userId: string;
+    orgId: string | null;
+    ipAddress?: string;
+    userAgent?: string;
+    rotateFromSessionId?: string;
+  }
+): Promise<{ sessionId: string; token: string; csrfToken: string }> {
+  const sessionId = crypto.randomUUID();
   const csrfToken = crypto.randomBytes(16).toString('hex');
+  const now = new Date();
+  const expMs = now.getTime() + 1000 * 60 * 60 * 12;
   const payload: SessionPayload = {
-    userId,
-    orgId,
+    sid: sessionId,
+    userId: params.userId,
+    orgId: params.orgId ?? '',
     csrfToken,
-    exp: Date.now() + 1000 * 60 * 60 * 12,
+    exp: expMs,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = signPayload(encoded);
-  return { token: `${encoded}.${sig}`, csrfToken };
+  const token = `${encoded}.${sig}`;
+  const tokenHash = hashSessionToken(token);
+  const nowIso = now.toISOString();
+
+  if (params.rotateFromSessionId) {
+    await db.execute('UPDATE sessions SET revoked_at = ? WHERE id = ?', [nowIso, params.rotateFromSessionId]);
+  }
+
+  await db.execute(
+    `INSERT INTO sessions (id, user_id, org_id, token_hash, csrf_token, user_agent, ip_address, expires_at, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      sessionId,
+      params.userId,
+      params.orgId || null,
+      tokenHash,
+      csrfToken,
+      params.userAgent ?? null,
+      params.ipAddress ?? null,
+      new Date(expMs).toISOString(),
+      nowIso,
+      nowIso,
+    ]
+  );
+
+  return { sessionId, token, csrfToken };
 }
 
-export function verifySessionToken(token: string | undefined): SessionPayload | null {
+export function verifySessionSignature(token: string | undefined): SessionPayload | null {
   if (!token) return null;
   const dot = token.indexOf('.');
   if (dot <= 0) return null;
@@ -63,13 +104,49 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
   }
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.userId || !parsed.orgId || !parsed.exp || parsed.exp < Date.now()) {
+    if (!parsed.userId || !parsed.exp || parsed.exp < Date.now()) {
       return null;
     }
     return parsed;
   } catch {
     return null;
   }
+}
+
+export async function validateSessionToken(
+  db: DbClient,
+  token: string | undefined
+): Promise<SessionPayload | null> {
+  const parsed = verifySessionSignature(token);
+  if (!parsed || !token) return null;
+
+  if (parsed.sid) {
+    const row = await db.queryOne<{ id: string; org_id: string | null; revoked_at: string | null; expires_at: string }>(
+      'SELECT id, org_id, revoked_at, expires_at FROM sessions WHERE id = ? AND token_hash = ?',
+      [parsed.sid, hashSessionToken(token)]
+    );
+    if (!row || row.revoked_at || row.expires_at < new Date().toISOString()) {
+      return null;
+    }
+    if (row.org_id && row.org_id !== parsed.orgId) {
+      parsed.orgId = row.org_id;
+    }
+  }
+  return parsed;
+}
+
+export async function revokeSession(db: DbClient, sessionId: string): Promise<void> {
+  await db.execute('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL', [
+    new Date().toISOString(),
+    sessionId,
+  ]);
+}
+
+export async function revokeAllUserSessions(db: DbClient, userId: string): Promise<void> {
+  await db.execute('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [
+    new Date().toISOString(),
+    userId,
+  ]);
 }
 
 const ROLE_CAPABILITIES: Record<Role, Capability[]> = {
@@ -112,7 +189,11 @@ const ROLE_CAPABILITIES: Record<Role, Capability[]> = {
     'assistant:query',
   ],
   contractor: [
+    'orgs:manage',
     'projects:manage',
+    'imports:write',
+    'products:write',
+    'suppliers:write',
     'pr:write',
     'rfq:write',
     'po:write',
@@ -220,102 +301,207 @@ export function resolveCapabilities(role: Role, canApprove: boolean): Capability
   return Array.from(caps);
 }
 
-export function loadSessionContext(
-  db: DatabaseSync,
+export async function loadSessionContext(
+  db: DbClient,
   userId: string,
-  orgId: string,
-  csrfToken: string
-): UserSessionContext {
-  const row = db
-    .prepare(
-      `SELECT
-        u.id AS user_id,
-        u.email,
-        u.display_name,
-        u.phone,
-        u.department,
-        u.company_name,
-        u.address,
-        u.city,
-        u.state,
-        u.pin_code,
-        u.is_demo,
-        u.active AS user_active,
-        u.email_verified,
-        u.mfa_enabled,
-        o.id AS org_id,
-        o.name AS org_name,
-        o.slug AS org_slug,
-        o.default_currency,
-        o.default_timezone,
-        o.data_mode,
-        m.id AS membership_id,
-        m.role,
-        m.can_approve,
-        m.approval_limit_inr,
-        m.status AS membership_status,
-        m.supplier_id,
-        m.company_id
-      FROM users u
-      JOIN memberships m ON m.user_id = u.id AND m.org_id = ?
-      JOIN organizations o ON o.id = m.org_id
-      WHERE u.id = ?`
-    )
-    .get(orgId, userId) as
-    | {
-        user_id: string;
-        email: string;
-        display_name: string;
-        phone: string | null;
-        department: string | null;
-        company_name: string | null;
-        address: string | null;
-        city: string | null;
-        state: string | null;
-        pin_code: string | null;
-        is_demo: number;
-        user_active: number;
-        email_verified: number;
-        mfa_enabled: number;
+  orgId: string | null,
+  csrfToken: string,
+  sessionId?: string
+): Promise<UserSessionContext> {
+  const userRow = await db.queryOne<{
+    id: string;
+    email: string;
+    display_name: string;
+    phone: string | null;
+    department: string | null;
+    job_title: string | null;
+    profile_image_url: string | null;
+    company_name: string | null;
+    address: string | null;
+    city: string | null;
+    state: string | null;
+    pin_code: string | null;
+    is_demo: number;
+    is_privileged: number;
+    onboarding_status: string;
+    active: number;
+    email_verified: number;
+    mfa_enabled: number;
+  }>('SELECT * FROM users WHERE id = ?', [userId]);
+
+  if (!userRow || !userRow.active) {
+    throw new AppError(401, 'SESSION_INVALID', 'User account is inactive or no longer exists.');
+  }
+
+  // Find active or pending membership
+  const memRow = orgId
+    ? await db.queryOne<{
+        id: string;
         org_id: string;
-        org_name: string;
-        org_slug: string;
-        default_currency: string;
-        default_timezone: string;
-        data_mode: string;
-        membership_id: string;
         role: Role;
         can_approve: number;
         approval_limit_inr: number;
-        membership_status: string;
+        status: string;
         supplier_id: string | null;
         company_id: string | null;
-      }
-    | undefined;
+      }>('SELECT * FROM memberships WHERE user_id = ? AND org_id = ? LIMIT 1', [userId, orgId])
+    : await db.queryOne<{
+        id: string;
+        org_id: string;
+        role: Role;
+        can_approve: number;
+        approval_limit_inr: number;
+        status: string;
+        supplier_id: string | null;
+        company_id: string | null;
+      }>("SELECT * FROM memberships WHERE user_id = ? ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, created_at DESC LIMIT 1", [userId]);
 
-  if (!row || !row.user_active || row.membership_status !== 'ACTIVE') {
-    throw new AppError(401, 'SESSION_INVALID', 'Active organization membership not found.');
+  // If no organization membership yet, route verified user cleanly into Enterprise Onboarding
+  if (!memRow) {
+    return {
+      sessionId,
+      userId: userRow.id,
+      email: userRow.email,
+      displayName: userRow.display_name,
+      phone: userRow.phone ?? null,
+      department: userRow.department ?? null,
+      jobTitle: userRow.job_title ?? null,
+      profileImageUrl: userRow.profile_image_url ?? null,
+      companyName: userRow.company_name ?? null,
+      address: userRow.address ?? null,
+      city: userRow.city ?? null,
+      state: userRow.state ?? null,
+      pinCode: userRow.pin_code ?? null,
+      isDemo: Boolean(userRow.is_demo),
+      isPrivileged: Boolean(userRow.is_privileged),
+      onboardingStatus: userRow.onboarding_status ?? 'ONBOARDING_INCOMPLETE',
+      onboardingRequired: true,
+      orgId: '',
+      orgName: 'Pending Organization Setup',
+      orgSlug: '',
+      orgCode: null,
+      orgVerificationStatus: 'Pending',
+      orgIndustry: null,
+      orgWorkspaceMode: 'CLEAN',
+      orgInterests: [],
+      defaultCurrency: 'INR',
+      defaultTimezone: 'Asia/Kolkata',
+      dataMode: 'PRODUCTION',
+      role: 'contractor',
+      canApprove: false,
+      approvalLimitInr: 0,
+      supplierId: null,
+      companyId: null,
+      mfaEnabled: Boolean(userRow.mfa_enabled),
+      emailVerified: Boolean(userRow.email_verified),
+      grantedSiteIds: [],
+      grantedSites: [],
+      capabilities: [],
+      permissions: [],
+      csrfToken,
+    };
   }
 
-  const sites = db
-    .prepare(
-      `SELECT s.id, s.code, s.name, s.timezone, s.site_type
-       FROM site_grants sg
-       JOIN sites s ON s.id = sg.site_id AND s.org_id = sg.org_id
-       WHERE sg.membership_id = ? AND sg.org_id = ? AND s.active = 1
-       ORDER BY s.code ASC`
-    )
-    .all(row.membership_id, row.org_id) as Array<{
+  if (memRow.status === 'SUSPENDED') {
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your organization membership has been suspended.');
+  }
+
+  const orgRow = await db.queryOne<{
+    id: string;
+    name: string;
+    slug: string;
+    org_code: string | null;
+    industry: string | null;
+    verification_status: string;
+    onboarding_completed: number;
+    workspace_mode: string;
+    default_currency: string;
+    default_timezone: string;
+    data_mode: string;
+  }>('SELECT * FROM organizations WHERE id = ?', [memRow.org_id]);
+
+  if (!orgRow) {
+    throw new AppError(401, 'SESSION_INVALID', 'Organization record not found.');
+  }
+
+  if (orgRow.verification_status === 'Suspended') {
+    throw new AppError(403, 'ORGANIZATION_SUSPENDED', 'This organization has been suspended by a platform administrator.');
+  }
+
+  const prefRow = await db.queryOne<{ industry: string | null; interests_json: string }>(
+    'SELECT industry, interests_json FROM organization_preferences WHERE org_id = ?',
+    [orgRow.id]
+  );
+
+  let orgInterests: string[] = [];
+  try {
+    if (prefRow?.interests_json) orgInterests = JSON.parse(prefRow.interests_json) as string[];
+  } catch {
+    orgInterests = [];
+  }
+
+  // If membership is awaiting admin approval, restrict capabilities until approved
+  if (memRow.status === 'PENDING_APPROVAL') {
+    return {
+      sessionId,
+      userId: userRow.id,
+      email: userRow.email,
+      displayName: userRow.display_name,
+      phone: userRow.phone ?? null,
+      department: userRow.department ?? null,
+      jobTitle: userRow.job_title ?? null,
+      profileImageUrl: userRow.profile_image_url ?? null,
+      companyName: userRow.company_name ?? null,
+      address: userRow.address ?? null,
+      city: userRow.city ?? null,
+      state: userRow.state ?? null,
+      pinCode: userRow.pin_code ?? null,
+      isDemo: Boolean(userRow.is_demo),
+      isPrivileged: Boolean(userRow.is_privileged),
+      onboardingStatus: 'PENDING_APPROVAL',
+      onboardingRequired: true,
+      orgId: orgRow.id,
+      orgName: orgRow.name,
+      orgSlug: orgRow.slug,
+      orgCode: orgRow.org_code ?? null,
+      orgVerificationStatus: orgRow.verification_status,
+      orgIndustry: prefRow?.industry ?? orgRow.industry ?? null,
+      orgWorkspaceMode: orgRow.workspace_mode ?? 'CLEAN',
+      orgInterests,
+      defaultCurrency: orgRow.default_currency,
+      defaultTimezone: orgRow.default_timezone,
+      dataMode: orgRow.data_mode,
+      role: memRow.role,
+      canApprove: false,
+      approvalLimitInr: 0,
+      supplierId: memRow.supplier_id ?? null,
+      companyId: memRow.company_id ?? null,
+      mfaEnabled: Boolean(userRow.mfa_enabled),
+      emailVerified: Boolean(userRow.email_verified),
+      grantedSiteIds: [],
+      grantedSites: [],
+      capabilities: [],
+      permissions: [],
+      csrfToken,
+    };
+  }
+
+  const sites = await db.queryAll<{
     id: string;
     code: string;
     name: string;
     timezone: string;
     site_type: string;
-  }>;
+  }>(
+    `SELECT s.id, s.code, s.name, s.timezone, s.site_type
+     FROM site_grants sg
+     JOIN sites s ON s.id = sg.site_id AND s.org_id = sg.org_id
+     WHERE sg.membership_id = ? AND sg.org_id = ? AND s.active = 1
+     ORDER BY s.code ASC`,
+    [memRow.id, orgRow.id]
+  );
 
-  const permRows = db
-    .prepare('SELECT * FROM role_permissions WHERE role = ? ORDER BY module ASC')
-    .all(row.role) as Array<{
+  const permRows = await db.queryAll<{
     module: string;
     can_view: number;
     can_create: number;
@@ -325,39 +511,52 @@ export function loadSessionContext(
     can_reject: number;
     can_assign: number;
     can_export: number;
-  }>;
+  }>('SELECT * FROM role_permissions WHERE role = ? ORDER BY module ASC', [memRow.role]);
 
   const canApprove =
-    Boolean(row.can_approve) ||
-    row.role === 'operations_approver' ||
-    row.role === 'super_admin' ||
-    row.role === 'government';
+    Boolean(memRow.can_approve) ||
+    memRow.role === 'operations_approver' ||
+    memRow.role === 'super_admin' ||
+    memRow.role === 'government';
+
+  const onboardingIncomplete = !orgRow.onboarding_completed && userRow.onboarding_status === 'ONBOARDING_INCOMPLETE';
 
   return {
-    userId: row.user_id,
-    email: row.email,
-    displayName: row.display_name,
-    phone: row.phone ?? null,
-    department: row.department ?? null,
-    companyName: row.company_name ?? null,
-    address: row.address ?? null,
-    city: row.city ?? null,
-    state: row.state ?? null,
-    pinCode: row.pin_code ?? null,
-    isDemo: Boolean(row.is_demo),
-    orgId: row.org_id,
-    orgName: row.org_name,
-    orgSlug: row.org_slug,
-    defaultCurrency: row.default_currency,
-    defaultTimezone: row.default_timezone,
-    dataMode: row.data_mode,
-    role: row.role,
+    sessionId,
+    userId: userRow.id,
+    email: userRow.email,
+    displayName: userRow.display_name,
+    phone: userRow.phone ?? null,
+    department: userRow.department ?? null,
+    jobTitle: userRow.job_title ?? null,
+    profileImageUrl: userRow.profile_image_url ?? null,
+    companyName: userRow.company_name ?? null,
+    address: userRow.address ?? null,
+    city: userRow.city ?? null,
+    state: userRow.state ?? null,
+    pinCode: userRow.pin_code ?? null,
+    isDemo: Boolean(userRow.is_demo),
+    isPrivileged: Boolean(userRow.is_privileged),
+    onboardingStatus: userRow.onboarding_status ?? 'ACTIVE',
+    onboardingRequired: onboardingIncomplete,
+    orgId: orgRow.id,
+    orgName: orgRow.name,
+    orgSlug: orgRow.slug,
+    orgCode: orgRow.org_code ?? null,
+    orgVerificationStatus: orgRow.verification_status ?? 'Pending',
+    orgIndustry: prefRow?.industry ?? orgRow.industry ?? null,
+    orgWorkspaceMode: orgRow.workspace_mode ?? 'CLEAN',
+    orgInterests,
+    defaultCurrency: orgRow.default_currency,
+    defaultTimezone: orgRow.default_timezone,
+    dataMode: orgRow.data_mode,
+    role: memRow.role,
     canApprove,
-    approvalLimitInr: row.approval_limit_inr,
-    supplierId: row.supplier_id ?? null,
-    companyId: row.company_id ?? null,
-    mfaEnabled: Boolean(row.mfa_enabled),
-    emailVerified: Boolean(row.email_verified),
+    approvalLimitInr: memRow.approval_limit_inr,
+    supplierId: memRow.supplier_id ?? null,
+    companyId: memRow.company_id ?? null,
+    mfaEnabled: Boolean(userRow.mfa_enabled),
+    emailVerified: Boolean(userRow.email_verified),
     grantedSiteIds: sites.map((s) => s.id),
     grantedSites: sites.map((s) => ({
       id: s.id,
@@ -366,7 +565,7 @@ export function loadSessionContext(
       timezone: s.timezone,
       siteType: s.site_type,
     })),
-    capabilities: resolveCapabilities(row.role, canApprove),
+    capabilities: resolveCapabilities(memRow.role, canApprove),
     permissions: permRows.map((p): PermissionMatrixRow => ({
       module: p.module,
       canView: Boolean(p.can_view),

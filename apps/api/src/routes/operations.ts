@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
 import { authenticateRequest, requireCapability, requireCsrf } from '../auth/rbac.js';
+import type { DbClient } from '../db/client.js';
 import { checkIdempotency, saveIdempotencyResult } from '../domain/idempotency.js';
 import { getInventoryLedger, listInventory, postInventoryAdjustment, type StockBucket } from '../domain/inventory.js';
 import { addShipmentMilestone, createShipment, getShipmentDetail, listShipments } from '../domain/logistics.js';
@@ -12,10 +12,9 @@ import {
   transitionPurchaseOrder,
 } from '../domain/procurement.js';
 
-export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync) {
-  // Procurement
+export function registerOperationsRoutes(app: FastifyInstance, db: DbClient) {
   app.get('/api/v1/purchase-orders', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const q = req.query as Record<string, string>;
     return listPurchaseOrders(db, ctx, {
       siteId: q.site_id,
@@ -30,15 +29,15 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
   });
 
   app.get('/api/v1/purchase-orders/:id', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const { id } = req.params as { id: string };
     return getPurchaseOrderDetail(db, ctx, id);
   });
 
   app.post('/api/v1/purchase-orders', async (req, reply) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'po:write', 'purchase_order');
+    await requireCapability(db, ctx, 'po:write', 'purchase_order');
     const body = req.body as {
       siteId: string;
       supplierId: string;
@@ -46,13 +45,13 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       notes?: string;
       lines: Array<{ productId: string; orderedQty: number; unitCost: number; dueDate: string }>;
     };
-    const res = createPurchaseOrder(db, ctx, body);
+    const res = await createPurchaseOrder(db, ctx, body);
     reply.code(201);
     return res;
   });
 
   app.post('/api/v1/purchase-orders/:id/transitions', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
     const { id } = req.params as { id: string };
     const body = req.body as {
@@ -63,15 +62,14 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       lineId?: string;
     };
     const cap = body.action === 'acknowledge' ? 'po:acknowledge' : 'po:write';
-    requireCapability(db, ctx, cap, 'purchase_order', id);
+    await requireCapability(db, ctx, cap, 'purchase_order', id);
     return transitionPurchaseOrder(db, ctx, id, body);
   });
 
-  // Receipts (Idempotency-Key required)
   app.post('/api/v1/receipts', async (req, reply) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'receipts:post', 'receipt');
+    await requireCapability(db, ctx, 'receipts:post', 'receipt');
     const body = req.body as {
       siteId: string;
       poId: string;
@@ -81,7 +79,7 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       lines: Array<{ poLineId: string; acceptedQty: number; quarantinedQty?: number }>;
     };
 
-    const idem = checkIdempotency(db, {
+    const idem = await checkIdempotency(db, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       routeKey: 'POST:/api/v1/receipts',
@@ -93,8 +91,8 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       return idem.body;
     }
 
-    const res = postReceipt(db, ctx, body);
-    saveIdempotencyResult(db, {
+    const res = await postReceipt(db, ctx, body);
+    await saveIdempotencyResult(db, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       routeKey: 'POST:/api/v1/receipts',
@@ -107,9 +105,8 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
     return res;
   });
 
-  // Inventory
   app.get('/api/v1/inventory', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const q = req.query as Record<string, string>;
     return listInventory(db, ctx, {
       siteId: q.site_id,
@@ -120,15 +117,15 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
   });
 
   app.get('/api/v1/inventory/:siteId/:productId', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const { siteId, productId } = req.params as { siteId: string; productId: string };
     return getInventoryLedger(db, ctx, siteId, productId);
   });
 
   app.post('/api/v1/inventory/adjustments', async (req, reply) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'inventory:adjust', 'inventory');
+    await requireCapability(db, ctx, 'inventory:adjust', 'inventory');
     const body = req.body as {
       siteId: string;
       productId: string;
@@ -138,7 +135,7 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       releaseQuarantine?: boolean;
     };
 
-    const idem = checkIdempotency(db, {
+    const idem = await checkIdempotency(db, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       routeKey: 'POST:/api/v1/inventory/adjustments',
@@ -150,11 +147,11 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       return idem.body;
     }
 
-    const res = postInventoryAdjustment(db, ctx, {
+    const res = await postInventoryAdjustment(db, ctx, {
       ...body,
       sourceKey: `adj:${ctx.userId}:${idem.key}`,
     });
-    saveIdempotencyResult(db, {
+    await saveIdempotencyResult(db, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       routeKey: 'POST:/api/v1/inventory/adjustments',
@@ -167,9 +164,8 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
     return res;
   });
 
-  // Logistics & Shipments
   app.get('/api/v1/shipments', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const q = req.query as Record<string, string>;
     return listShipments(db, ctx, {
       siteId: q.site_id,
@@ -180,15 +176,15 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
   });
 
   app.get('/api/v1/shipments/:id', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const { id } = req.params as { id: string };
     return getShipmentDetail(db, ctx, id);
   });
 
   app.post('/api/v1/shipments', async (req, reply) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'shipments:write', 'shipment');
+    await requireCapability(db, ctx, 'shipments:write', 'shipment');
     const body = req.body as {
       siteId: string;
       poId?: string;
@@ -197,15 +193,15 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       eta: string;
       lines: Array<{ productId: string; poLineId?: string; qty: number }>;
     };
-    const res = createShipment(db, ctx, body);
+    const res = await createShipment(db, ctx, body);
     reply.code(201);
     return res;
   });
 
   app.post('/api/v1/shipments/:id/milestones', async (req, reply) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'shipments:write', 'shipment');
+    await requireCapability(db, ctx, 'shipments:write', 'shipment');
     const { id } = req.params as { id: string };
     const body = req.body as {
       eventType: 'Planned' | 'Dispatched' | 'In Transit' | 'Delivered' | 'Cancelled' | 'Delay Notice' | 'Customs Hold';
@@ -216,7 +212,7 @@ export function registerOperationsRoutes(app: FastifyInstance, db: DatabaseSync)
       notes?: string;
       updatedEta?: string;
     };
-    const res = addShipmentMilestone(db, ctx, id, body);
+    const res = await addShipmentMilestone(db, ctx, id, body);
     reply.code(201);
     return res;
   });

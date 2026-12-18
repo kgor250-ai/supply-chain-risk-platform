@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { resolveScopedSiteIds, sqlInPlaceholders } from '../auth/rbac.js';
 import { config } from '../config.js';
 import type { UserSessionContext } from './types.js';
@@ -26,22 +26,21 @@ export const SUPPORTED_ASSISTANT_QUERIES = [
   },
 ];
 
-export function queryReadOnlyAssistant(
-  db: DatabaseSync,
+export async function queryReadOnlyAssistant(
+  db: DbClient,
   ctx: UserSessionContext,
   input: { question: string; siteId?: string }
 ) {
-  const siteIds = resolveScopedSiteIds(db, ctx, input.siteId, 'assistant');
+  const siteIds = await resolveScopedSiteIds(db, ctx, input.siteId, 'assistant');
   const placeholders = sqlInPlaceholders(siteIds);
   const asOf = config.demoAsOf;
   const q = (input.question || '').toLowerCase();
 
-  const staleFeeds = db
-    .prepare(
-      `SELECT feed_code, feed_name, last_event_at, status FROM source_feeds
-       WHERE org_id = ? AND site_id IN (${placeholders}) AND status = 'STALE'`
-    )
-    .all(ctx.orgId, ...siteIds) as Array<{ feed_code: string; feed_name: string; last_event_at: string }>;
+  const staleFeeds = await db.queryAll<{ feed_code: string; feed_name: string; last_event_at: string }>(
+    `SELECT feed_code, feed_name, last_event_at, status FROM source_feeds
+     WHERE org_id = ? AND site_id IN (${placeholders}) AND status = 'STALE'`,
+    [ctx.orgId, ...siteIds]
+  );
 
   const dataGaps =
     staleFeeds.length > 0
@@ -49,25 +48,24 @@ export function queryReadOnlyAssistant(
       : [];
 
   if (q.includes('po') || q.includes('miss') || q.includes('late') || q.includes('delivery')) {
-    const rows = db
-      .prepare(
-        `SELECT po.id, po.po_number, s.code AS site_code, sup.name AS supplier_name,
-                pol.due_date, p.sku,
-                (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS open_qty,
-                sh.tracking_ref, sh.eta
-         FROM purchase_order_lines pol
-         JOIN purchase_orders po ON po.id = pol.po_id
-         JOIN sites s ON s.id = po.site_id
-         JOIN suppliers sup ON sup.id = po.supplier_id
-         JOIN products p ON p.id = pol.product_id
-         LEFT JOIN shipments sh ON sh.po_id = po.id
-         WHERE po.org_id = ? AND po.site_id IN (${placeholders})
-           AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
-           AND (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) > 0
-           AND (pol.due_date <= '2026-12-22' AND (pol.due_date < ? OR (sh.eta IS NOT NULL AND substr(sh.eta, 1, 10) > pol.due_date)))
-         ORDER BY pol.due_date ASC`
-      )
-      .all(ctx.orgId, ...siteIds, asOf.slice(0, 10)) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT po.id, po.po_number, s.code AS site_code, sup.name AS supplier_name,
+              pol.due_date, p.sku,
+              (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS open_qty,
+              sh.tracking_ref, sh.eta
+       FROM purchase_order_lines pol
+       JOIN purchase_orders po ON po.id = pol.po_id
+       JOIN sites s ON s.id = po.site_id
+       JOIN suppliers sup ON sup.id = po.supplier_id
+       JOIN products p ON p.id = pol.product_id
+       LEFT JOIN shipments sh ON sh.po_id = po.id
+       WHERE po.org_id = ? AND po.site_id IN (${placeholders})
+         AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
+         AND (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) > 0
+         AND (pol.due_date <= '2026-12-22' AND (pol.due_date < ? OR (sh.eta IS NOT NULL AND SUBSTR(sh.eta, 1, 10) > pol.due_date)))
+       ORDER BY pol.due_date ASC`,
+      [ctx.orgId, ...siteIds, asOf.slice(0, 10)]
+    );
 
     return {
       supported: true,
@@ -93,18 +91,17 @@ export function queryReadOnlyAssistant(
   }
 
   if (q.includes('shortage') || q.includes('stock') || q.includes('critical') || q.includes('risk')) {
-    const rows = db
-      .prepare(
-        `SELECT e.id, e.title, e.severity, e.shortage_qty, e.summary, s.code AS site_code, p.sku
-         FROM exceptions e
-         JOIN sites s ON s.id = e.site_id
-         LEFT JOIN products p ON p.id = e.product_id
-         WHERE e.org_id = ? AND e.site_id IN (${placeholders})
-           AND e.exception_type IN ('STOCK_SHORTAGE', 'LOW_STOCK')
-           AND e.status IN ('Open', 'Acknowledged', 'Investigating', 'Action Pending')
-         ORDER BY CASE e.severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 ELSE 3 END ASC, e.shortage_qty DESC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT e.id, e.title, e.severity, e.shortage_qty, e.summary, s.code AS site_code, p.sku
+       FROM exceptions e
+       JOIN sites s ON s.id = e.site_id
+       LEFT JOIN products p ON p.id = e.product_id
+       WHERE e.org_id = ? AND e.site_id IN (${placeholders})
+         AND e.exception_type IN ('STOCK_SHORTAGE', 'LOW_STOCK')
+         AND e.status IN ('Open', 'Acknowledged', 'Investigating', 'Action Pending')
+       ORDER BY CASE e.severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 ELSE 3 END ASC, e.shortage_qty DESC`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       supported: true,
@@ -125,16 +122,15 @@ export function queryReadOnlyAssistant(
   }
 
   if (q.includes('shipment') || q.includes('dwell') || q.includes('stall') || q.includes('transit')) {
-    const rows = db
-      .prepare(
-        `SELECT e.id, e.title, e.summary, e.subject_id, s.code AS site_code
-         FROM exceptions e
-         JOIN sites s ON s.id = e.site_id
-         WHERE e.org_id = ? AND e.site_id IN (${placeholders})
-           AND e.exception_type = 'SHIPMENT_DWELL'
-           AND e.status IN ('Open', 'Acknowledged', 'Investigating', 'Action Pending')`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT e.id, e.title, e.summary, e.subject_id, s.code AS site_code
+       FROM exceptions e
+       JOIN sites s ON s.id = e.site_id
+       WHERE e.org_id = ? AND e.site_id IN (${placeholders})
+         AND e.exception_type = 'SHIPMENT_DWELL'
+         AND e.status IN ('Open', 'Acknowledged', 'Investigating', 'Action Pending')`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       supported: true,
@@ -155,12 +151,11 @@ export function queryReadOnlyAssistant(
   }
 
   if (q.includes('fresh') || q.includes('stale') || q.includes('feed')) {
-    const feeds = db
-      .prepare(
-        `SELECT sf.*, s.code AS site_code FROM source_feeds sf JOIN sites s ON s.id = sf.site_id
-         WHERE sf.org_id = ? AND sf.site_id IN (${placeholders})`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const feeds = await db.queryAll<Record<string, unknown>>(
+      `SELECT sf.*, s.code AS site_code FROM source_feeds sf JOIN sites s ON s.id = sf.site_id
+       WHERE sf.org_id = ? AND sf.site_id IN (${placeholders})`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       supported: true,
@@ -178,15 +173,14 @@ export function queryReadOnlyAssistant(
   }
 
   if (q.includes('approval') || q.includes('pending') || q.includes('decision') || q.includes('proposal')) {
-    const rows = db
-      .prepare(
-        `SELECT d.id, d.option_title, d.known_cost_inr, d.exception_id, s.code AS site_code, u.display_name AS submitter
-         FROM decisions d
-         JOIN sites s ON s.id = d.site_id
-         LEFT JOIN users u ON u.id = d.submitted_by
-         WHERE d.org_id = ? AND d.site_id IN (${placeholders}) AND d.status = 'Submitted'`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT d.id, d.option_title, d.known_cost_inr, d.exception_id, s.code AS site_code, u.display_name AS submitter
+       FROM decisions d
+       JOIN sites s ON s.id = d.site_id
+       LEFT JOIN users u ON u.id = d.submitted_by
+       WHERE d.org_id = ? AND d.site_id IN (${placeholders}) AND d.status = 'Submitted'`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       supported: true,

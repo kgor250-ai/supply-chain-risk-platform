@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../app.js';
-import { openDatabase, runMigrations, setDbForTesting } from '../db/connection.js';
+import { createSqliteClient, type DbClient } from '../db/client.js';
+import { runMigrations, setDbForTesting } from '../db/connection.js';
 import { seedDatabase } from '../db/seed.js';
-import { enqueueOutboxJob, processPendingJobs, retryFailedJob } from '../domain/jobs.js';
+import { enqueueOutboxJob } from '../domain/jobs.js';
 import { runRiskScan } from '../domain/risk.js';
-import type { DatabaseSync } from 'node:sqlite';
 
 interface AuthSession {
   cookie: string;
@@ -31,15 +31,19 @@ async function loginAs(app: FastifyInstance, email: string): Promise<AuthSession
 }
 
 describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
-  let db: DatabaseSync;
+  let db: DbClient;
   let app: FastifyInstance;
 
-  beforeEach(() => {
-    db = openDatabase(':memory:');
+  beforeEach(async () => {
+    db = createSqliteClient(':memory:');
     setDbForTesting(db);
-    runMigrations(db);
-    seedDatabase(db);
-    app = buildApp(db);
+    await runMigrations(db);
+    await seedDatabase(db);
+    app = await buildApp(db);
+  });
+
+  afterEach(async () => {
+    await db.close();
   });
 
   it('AT-01 & AT-03: Partial receipt (40 of 100), idempotent replay, payload conflict 409, and over-receipt rejection', async () => {
@@ -200,23 +204,24 @@ describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
     expect(asstRes.json().answer).not.toContain('PO-2026-104');
 
     // Verify audit event logged for denied cross-site access
-    const auditRow = db
-      .prepare("SELECT COUNT(*) AS cnt FROM audit_events WHERE actor_id = ? AND outcome = 'DENIED'")
-      .get(cheUser.userId) as { cnt: number };
-    expect(auditRow.cnt).toBeGreaterThanOrEqual(2);
+    const auditRow = await db.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM audit_events WHERE actor_id = ? AND outcome = 'DENIED'",
+      [cheUser.userId]
+    );
+    expect(Number(auditRow?.cnt ?? 0)).toBeGreaterThanOrEqual(2);
   });
 
   it('AT-04 & AT-06: Stale source detection, deduplicated risk scan, and OTIF 80% reconciliation', async () => {
     const analyst = await loginAs(app, 'analyst@apex-pilot.local');
 
     // Repeat risk scan does not duplicate active exceptions
-    const beforeCount = (
-      db.prepare("SELECT COUNT(*) AS cnt FROM exceptions WHERE status = 'Open'").get() as { cnt: number }
-    ).cnt;
-    const scan2 = runRiskScan(db, 'org-apex-pilot', '2026-12-15T07:20:00Z', 'user-admin');
-    const afterCount = (
-      db.prepare("SELECT COUNT(*) AS cnt FROM exceptions WHERE status = 'Open'").get() as { cnt: number }
-    ).cnt;
+    const beforeCount = Number(
+      (await db.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM exceptions WHERE status = 'Open'"))?.cnt ?? 0
+    );
+    const scan2 = await runRiskScan(db, 'org-apex-pilot', '2026-12-15T07:20:00Z', 'user-admin');
+    const afterCount = Number(
+      (await db.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM exceptions WHERE status = 'Open'"))?.cnt ?? 0
+    );
     expect(scan2.created).toBe(0);
     expect(afterCount).toBe(beforeCount);
 
@@ -520,7 +525,7 @@ describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
     expect(commitRes.json().batch.committed_rows).toBe(1);
 
     // Outbox job retry without duplicate changes
-    const { jobId } = enqueueOutboxJob(db, {
+    const { jobId } = await enqueueOutboxJob(db, {
       orgId: 'org-apex-pilot',
       jobType: 'RISK_SCAN',
       dedupeKey: 'test-job-retry-1',
@@ -528,7 +533,7 @@ describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
       payload: { asOf: '2026-12-15T07:20:00Z' },
       createdBy: admin.userId,
     });
-    db.prepare("UPDATE outbox_jobs SET status = 'FAILED', last_error = 'Simulated transient error' WHERE id = ?").run(jobId);
+    await db.execute("UPDATE outbox_jobs SET status = 'FAILED', last_error = 'Simulated transient error' WHERE id = ?", [jobId]);
 
     const retryRes = await app.inject({
       method: 'POST',
@@ -697,12 +702,10 @@ describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
     expect(poRes.json().purchaseOrder.po_number).toBe('PO-2026-104');
 
     // 4. Out-of-scope CHE-03 exception & PO URLs return 404
-    const cheExc = db
-      .prepare("SELECT id FROM exceptions WHERE site_id = 'site-che-03' LIMIT 1")
-      .get() as { id: string };
+    const cheExc = await db.queryOne<{ id: string }>("SELECT id FROM exceptions WHERE site_id = 'site-che-03' LIMIT 1");
     const deniedExc = await app.inject({
       method: 'GET',
-      url: `/api/v1/exceptions/${cheExc.id}`,
+      url: `/api/v1/exceptions/${cheExc!.id}`,
       headers: { cookie: blrBuyer.cookie },
     });
     expect(deniedExc.statusCode).toBe(404);
@@ -827,7 +830,7 @@ describe('Supply Chain V0.1 Pilot Acceptance Suite', () => {
     });
 
     // Drop PUN-02 stock below transferable threshold before execution
-    db.prepare("UPDATE stock_balances SET usable_qty = 60 WHERE site_id = 'site-pun-02' AND product_id = 'prod-brg420'").run();
+    await db.execute("UPDATE stock_balances SET usable_qty = 60 WHERE site_id = 'site-pun-02' AND product_id = 'prod-brg420'");
 
     const blockedExec = await app.inject({
       method: 'POST',

@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
 import { buildApp } from '../app.js';
-import { openDatabase, runMigrations, setDbForTesting } from '../db/connection.js';
+import { createSqliteClient, type DbClient } from '../db/client.js';
+import { runMigrations, setDbForTesting } from '../db/connection.js';
 import { seedDatabase } from '../db/seed.js';
+import { setEmailTransportForTesting } from '../services/email.js';
 
 interface AuthSession {
   cookie: string;
@@ -29,18 +30,29 @@ async function loginAs(app: FastifyInstance, email: string, password = 'PilotDem
 }
 
 describe('V1.0 Enterprise Supply Chain Management & Risk Intelligence Suite', () => {
-  let db: DatabaseSync;
+  let db: DbClient;
   let app: FastifyInstance;
+  let otps: Array<{ to: string; otp: string }>;
 
-  beforeEach(() => {
-    db = openDatabase(':memory:');
+  beforeEach(async () => {
+    db = createSqliteClient(':memory:');
     setDbForTesting(db);
-    runMigrations(db);
-    seedDatabase(db);
-    app = buildApp(db);
+    await runMigrations(db);
+    await seedDatabase(db);
+    app = await buildApp(db);
+    otps = [];
+    setEmailTransportForTesting(async ({ to, otpForTestOnly }) => {
+      otps.push({ to, otp: otpForTestOnly });
+      return { delivered: true, status: 'DELIVERED', providerMessageId: `v1-msg-${otps.length}` };
+    });
   });
 
-  it('Module 01: All 6 V1.0 roles sign in, Gov self-registration requires Super Admin approval, password reset & MFA', async () => {
+  afterEach(async () => {
+    setEmailTransportForTesting(null);
+    await db.close();
+  });
+
+  it('Module 01: All 6 V1.0 roles sign in, Gov onboarding requires Super Admin approval + MFA', async () => {
     const v1Emails = [
       'superadmin@apex-pilot.local',
       'gov.officer@apex-pilot.local',
@@ -56,58 +68,59 @@ describe('V1.0 Enterprise Supply Chain Management & Risk Intelligence Suite', ()
 
     const superAdmin = await loginAs(app, 'superadmin@apex-pilot.local');
 
-    // Register new Government user -> PENDING_APPROVAL
-    const regRes = await app.inject({
+    // New Government user signs in with Email OTP and onboards a Government Dept -> PENDING_APPROVAL
+    const govEmail = 'new.gov@kuidfc.example';
+    await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { email: govEmail } });
+    const otp1 = otps[otps.length - 1].otp;
+    const otpRes = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/verify', payload: { email: govEmail, otp: otp1 } });
+    expect(otpRes.statusCode).toBe(200);
+    const govCookie = String(otpRes.headers['set-cookie']).split(';')[0];
+    const govCsrf = otpRes.json().user.csrfToken as string;
+
+    const obRes = await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/register',
+      url: '/api/v1/onboarding/submit',
+      headers: { cookie: govCookie, 'x-csrf-token': govCsrf },
       payload: {
-        email: 'new.gov@kuidfc.example',
-        displayName: 'New Gov Inspector',
-        password: 'GovUser!2026',
-        role: 'government',
+        personalInfo: { fullName: 'New Gov Inspector', jobTitle: 'Commissioner' },
+        orgAction: 'CREATE',
+        companyProfile: { companyName: 'State Public Works Dept', orgType: 'GOVERNMENT_DEPT' },
+        industry: 'Government and Public Sector',
+        workspaceMode: 'CLEAN',
       },
     });
-    expect(regRes.statusCode).toBe(201);
-    expect(regRes.json().status).toBe('PENDING_APPROVAL');
-    const newUserId = regRes.json().userId;
+    expect(obRes.statusCode).toBe(200);
+    expect(obRes.json().status).toBe('PENDING_APPROVAL');
+    const newOrgId = obRes.json().orgId as string;
 
-    // Login before admin approval fails 403
-    const blockedLogin = await app.inject({
+    // Subsequent OTP login while pending approval fails 403 ACCOUNT_PENDING_APPROVAL
+    await db.execute('UPDATE email_otps SET resend_available_at = ? WHERE email = ?', ['2020-01-01T00:00:00Z', govEmail]);
+    await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { email: govEmail } });
+    const otp2 = otps[otps.length - 1].otp;
+    const blockedOtp = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/verify', payload: { email: govEmail, otp: otp2 } });
+    expect(blockedOtp.statusCode).toBe(403);
+    expect(blockedOtp.json().code).toBe('ACCOUNT_PENDING_APPROVAL');
+
+    // Approve government user & organization -> OTP + Privileged MFA succeeds
+    await db.execute("UPDATE users SET approval_status = 'ACTIVE' WHERE email = ?", [govEmail]);
+    await db.execute("UPDATE memberships SET status = 'ACTIVE' WHERE org_id = ?", [newOrgId]);
+    await db.execute("UPDATE organizations SET verification_status = 'Verified' WHERE id = ?", [newOrgId]);
+    await db.execute('UPDATE email_otps SET resend_available_at = ? WHERE email = ?', ['2020-01-01T00:00:00Z', govEmail]);
+
+    await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { email: govEmail } });
+    const otp3 = otps[otps.length - 1].otp;
+    const mfaPrompt = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/verify', payload: { email: govEmail, otp: otp3 } });
+    expect(mfaPrompt.statusCode).toBe(200);
+    expect(mfaPrompt.json().mfaRequired).toBe(true);
+
+    const mfaDone = await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/login',
-      payload: { email: 'new.gov@kuidfc.example', password: 'GovUser!2026' },
+      url: '/api/v1/auth/mfa/verify',
+      payload: { challengeToken: mfaPrompt.json().challengeToken, mfaCode: '123456' },
     });
-    expect(blockedLogin.statusCode).toBe(403);
-    expect(blockedLogin.json().code).toBe('ACCOUNT_PENDING_APPROVAL');
-
-    // Super Admin approves user -> login succeeds
-    const approveRes = await app.inject({
-      method: 'POST',
-      url: `/api/v1/admin/users/${newUserId}/status`,
-      headers: { cookie: superAdmin.cookie, 'x-csrf-token': superAdmin.csrfToken },
-      payload: { status: 'ACTIVE' },
-    });
-    expect(approveRes.statusCode).toBe(200);
-
-    const govSession = await loginAs(app, 'new.gov@kuidfc.example', 'GovUser!2026');
-    expect(govSession.userId).toBe(newUserId);
-
-    // Forgot & reset password
-    const forgotRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/forgot-password',
-      payload: { email: 'new.gov@kuidfc.example' },
-    });
-    const resetToken = forgotRes.json().resetToken;
-    expect(resetToken).toBeTruthy();
-
-    const resetRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/reset-password',
-      payload: { token: resetToken, newPassword: 'GovUpdated!2026' },
-    });
-    expect(resetRes.statusCode).toBe(200);
-    await loginAs(app, 'new.gov@kuidfc.example', 'GovUpdated!2026');
+    expect(mfaDone.statusCode).toBe(200);
+    expect(mfaDone.json().user.email).toBe(govEmail);
+    expect(superAdmin.userId).toBeTruthy();
   });
 
   it('Module 02 & 03: Company registration, GSTIN validation, verification workflow, scoped projects & supplier comparison', async () => {

@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { resolveScopedSiteIds, sqlInPlaceholders } from '../auth/rbac.js';
 import { AppError, type UserSessionContext } from './types.js';
 
@@ -14,8 +14,8 @@ export type ReportType =
   | 'demand_supply'
   | 'project_performance';
 
-export function buildScopedReport(
-  db: DatabaseSync,
+export async function buildScopedReport(
+  db: DbClient,
   ctx: UserSessionContext,
   params: {
     reportType: ReportType;
@@ -25,29 +25,28 @@ export function buildScopedReport(
     to?: string;
   }
 ) {
-  const siteIds = resolveScopedSiteIds(db, ctx, params.siteId, 'report');
+  const siteIds = await resolveScopedSiteIds(db, ctx, params.siteId, 'report');
   const placeholders = sqlInPlaceholders(siteIds);
 
   if (params.reportType === 'exceptions') {
-    const args: string[] = [ctx.orgId, ...siteIds];
+    const args: unknown[] = [ctx.orgId, ...siteIds];
     let where = `WHERE e.org_id = ? AND e.site_id IN (${placeholders})`;
     if (params.severity && params.severity !== 'all') {
       const sevs = params.severity.split(',').map((s) => s.trim());
       where += ` AND e.severity IN (${sqlInPlaceholders(sevs)})`;
       args.push(...sevs);
     }
-    const rows = db
-      .prepare(
-        `SELECT s.code AS site_code, e.exception_type, e.severity, e.status, COALESCE(p.sku, '-') AS sku,
-                e.shortage_qty, e.title, e.first_seen, e.last_seen, COALESCE(u.display_name, 'Unassigned') AS owner
-         FROM exceptions e
-         JOIN sites s ON s.id = e.site_id
-         LEFT JOIN products p ON p.id = e.product_id
-         LEFT JOIN users u ON u.id = e.owner_id
-         ${where}
-         ORDER BY e.severity ASC, e.first_seen DESC`
-      )
-      .all(...args) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT s.code AS site_code, e.exception_type, e.severity, e.status, COALESCE(p.sku, '-') AS sku,
+              e.shortage_qty, e.title, e.first_seen, e.last_seen, COALESCE(u.display_name, 'Unassigned') AS owner
+       FROM exceptions e
+       JOIN sites s ON s.id = e.site_id
+       LEFT JOIN products p ON p.id = e.product_id
+       LEFT JOIN users u ON u.id = e.owner_id
+       ${where}
+       ORDER BY e.severity ASC, e.first_seen DESC`,
+      args
+    );
 
     return {
       reportType: params.reportType,
@@ -59,19 +58,21 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'inventory_position') {
-    const rows = db
-      .prepare(
-        `SELECT s.code AS site_code, p.sku, p.name AS product_name, p.base_uom,
-                sb.usable_qty, sb.reserved_qty, (sb.usable_qty - sb.reserved_qty) AS available_qty,
-                sb.quarantined_qty, sb.inbound_qty, sb.safety_stock_qty, sb.protected_min_qty,
-                ROUND(sb.usable_qty * p.unit_cost, 2) AS stock_value_inr, sb.as_of
-         FROM stock_balances sb
-         JOIN sites s ON s.id = sb.site_id
-         JOIN products p ON p.id = sb.product_id
-         WHERE sb.org_id = ? AND sb.site_id IN (${placeholders})
-         ORDER BY s.code ASC, p.sku ASC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT s.code AS site_code, p.sku, p.name AS product_name, p.base_uom,
+              sb.usable_qty, sb.reserved_qty, (sb.usable_qty - sb.reserved_qty) AS available_qty,
+              sb.quarantined_qty, sb.inbound_qty, sb.safety_stock_qty, sb.protected_min_qty,
+              (sb.usable_qty * p.unit_cost) AS stock_value_inr, sb.as_of
+       FROM stock_balances sb
+       JOIN sites s ON s.id = sb.site_id
+       JOIN products p ON p.id = sb.product_id
+       WHERE sb.org_id = ? AND sb.site_id IN (${placeholders})
+       ORDER BY s.code ASC, p.sku ASC`,
+      [ctx.orgId, ...siteIds]
+    );
+    for (const r of rows) {
+      r.stock_value_inr = Number(Number(r.stock_value_inr ?? 0).toFixed(2));
+    }
 
     return {
       reportType: params.reportType,
@@ -83,18 +84,17 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'supplier_performance') {
-    const rows = db
-      .prepare(
-        `SELECT sup.supplier_code, sup.name, sup.qualification_status, sup.lead_time_days,
-                sup.capacity_per_week, sup.otif_score, sup.quality_rate, sup.sample_size, sup.scorecard_period,
-                COUNT(DISTINCT CASE WHEN po.site_id IN (${placeholders}) THEN po.id END) AS scoped_po_count
-         FROM suppliers sup
-         LEFT JOIN purchase_orders po ON po.supplier_id = sup.id AND po.org_id = sup.org_id
-         WHERE sup.org_id = ? AND sup.active = 1
-         GROUP BY sup.id
-         ORDER BY sup.supplier_code ASC`
-      )
-      .all(...siteIds, ctx.orgId) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT sup.supplier_code, sup.name, sup.qualification_status, sup.lead_time_days,
+              sup.capacity_per_week, sup.otif_score, sup.quality_rate, sup.sample_size, sup.scorecard_period,
+              COUNT(DISTINCT CASE WHEN po.site_id IN (${placeholders}) THEN po.id END) AS scoped_po_count
+       FROM suppliers sup
+       LEFT JOIN purchase_orders po ON po.supplier_id = sup.id AND po.org_id = sup.org_id
+       WHERE sup.org_id = ? AND sup.active = 1
+       GROUP BY sup.id
+       ORDER BY sup.supplier_code ASC`,
+      [...siteIds, ctx.orgId]
+    );
 
     return {
       reportType: params.reportType,
@@ -108,22 +108,21 @@ export function buildScopedReport(
   if (params.reportType === 'order_service') {
     const fromDate = (params.from ?? '2026-11-16').slice(0, 10);
     const toDate = (params.to ?? '2026-12-31').slice(0, 10);
-    const rows = db
-      .prepare(
-        `SELECT po.po_number, s.code AS site_code, sup.supplier_code, po.status, p.sku,
-                pol.ordered_qty, pol.received_accepted_qty,
-                (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS remaining_qty,
-                pol.original_due_date, pol.due_date, pol.completed_at, po.currency
-         FROM purchase_order_lines pol
-         JOIN purchase_orders po ON po.id = pol.po_id
-         JOIN sites s ON s.id = po.site_id
-         JOIN suppliers sup ON sup.id = po.supplier_id
-         JOIN products p ON p.id = pol.product_id
-         WHERE po.org_id = ? AND po.site_id IN (${placeholders})
-           AND pol.due_date >= ? AND pol.due_date <= ?
-         ORDER BY pol.due_date ASC, po.po_number ASC`
-      )
-      .all(ctx.orgId, ...siteIds, fromDate, toDate) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT po.po_number, s.code AS site_code, sup.supplier_code, po.status, p.sku,
+              pol.ordered_qty, pol.received_accepted_qty,
+              (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS remaining_qty,
+              pol.original_due_date, pol.due_date, pol.completed_at, po.currency
+       FROM purchase_order_lines pol
+       JOIN purchase_orders po ON po.id = pol.po_id
+       JOIN sites s ON s.id = po.site_id
+       JOIN suppliers sup ON sup.id = po.supplier_id
+       JOIN products p ON p.id = pol.product_id
+       WHERE po.org_id = ? AND po.site_id IN (${placeholders})
+         AND pol.due_date >= ? AND pol.due_date <= ?
+       ORDER BY pol.due_date ASC, po.po_number ASC`,
+      [ctx.orgId, ...siteIds, fromDate, toDate]
+    );
 
     return {
       reportType: params.reportType,
@@ -135,16 +134,19 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'warehouse_utilization') {
-    const rows = db
-      .prepare(
-        `SELECT w.code, w.name, s.code AS site_code, w.location, w.capacity_units, w.used_units,
-                ROUND((w.used_units * 100.0) / MAX(w.capacity_units, 1), 1) AS utilization_pct, w.uom, w.manager_name
-         FROM warehouses w
-         JOIN sites s ON s.id = w.site_id
-         WHERE w.org_id = ? AND w.site_id IN (${placeholders}) AND w.active = 1
-         ORDER BY utilization_pct DESC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT w.code, w.name, s.code AS site_code, w.location, w.capacity_units, w.used_units,
+              w.uom, w.manager_name
+       FROM warehouses w
+       JOIN sites s ON s.id = w.site_id
+       WHERE w.org_id = ? AND w.site_id IN (${placeholders}) AND w.active = 1
+       ORDER BY w.used_units DESC`,
+      [ctx.orgId, ...siteIds]
+    );
+    for (const r of rows) {
+      const cap = Math.max(Number(r.capacity_units ?? 1), 1);
+      r.utilization_pct = Number(((Number(r.used_units ?? 0) * 100) / cap).toFixed(1));
+    }
 
     return {
       reportType: params.reportType,
@@ -156,17 +158,16 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'freight_cost') {
-    const rows = db
-      .prepare(
-        `SELECT sh.tracking_ref, s.code AS site_code, sh.carrier, sh.status, sh.freight_cost_inr,
-                sh.eta, sh.last_milestone_at, COALESCE(po.po_number, '-') AS po_number
-         FROM shipments sh
-         JOIN sites s ON s.id = sh.site_id
-         LEFT JOIN purchase_orders po ON po.id = sh.po_id
-         WHERE sh.org_id = ? AND sh.site_id IN (${placeholders})
-         ORDER BY sh.freight_cost_inr DESC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT sh.tracking_ref, s.code AS site_code, sh.carrier, sh.status, sh.freight_cost_inr,
+              sh.eta, sh.last_milestone_at, COALESCE(po.po_number, '-') AS po_number
+       FROM shipments sh
+       JOIN sites s ON s.id = sh.site_id
+       LEFT JOIN purchase_orders po ON po.id = sh.po_id
+       WHERE sh.org_id = ? AND sh.site_id IN (${placeholders})
+       ORDER BY sh.freight_cost_inr DESC`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       reportType: params.reportType,
@@ -178,19 +179,18 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'demand_supply') {
-    const rows = db
-      .prepare(
-        `SELECT s.code AS site_code, p.sku, p.name AS product_name,
-                (sb.usable_qty - sb.reserved_qty) AS available_qty, sb.inbound_qty,
-                COALESCE((SELECT SUM(d.quantity) FROM demand_observations d WHERE d.org_id = sb.org_id AND d.site_id = sb.site_id AND d.product_id = sb.product_id AND d.committed_flag = 1), 0) AS committed_demand_7d,
-                ((sb.usable_qty - sb.reserved_qty) + sb.inbound_qty - COALESCE((SELECT SUM(d.quantity) FROM demand_observations d WHERE d.org_id = sb.org_id AND d.site_id = sb.site_id AND d.product_id = sb.product_id AND d.committed_flag = 1), 0)) AS net_position
-         FROM stock_balances sb
-         JOIN sites s ON s.id = sb.site_id
-         JOIN products p ON p.id = sb.product_id
-         WHERE sb.org_id = ? AND sb.site_id IN (${placeholders})
-         ORDER BY net_position ASC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT s.code AS site_code, p.sku, p.name AS product_name,
+              (sb.usable_qty - sb.reserved_qty) AS available_qty, sb.inbound_qty,
+              COALESCE((SELECT SUM(d.quantity) FROM demand_observations d WHERE d.org_id = sb.org_id AND d.site_id = sb.site_id AND d.product_id = sb.product_id AND d.committed_flag = 1), 0) AS committed_demand_7d,
+              ((sb.usable_qty - sb.reserved_qty) + sb.inbound_qty - COALESCE((SELECT SUM(d.quantity) FROM demand_observations d WHERE d.org_id = sb.org_id AND d.site_id = sb.site_id AND d.product_id = sb.product_id AND d.committed_flag = 1), 0)) AS net_position
+       FROM stock_balances sb
+       JOIN sites s ON s.id = sb.site_id
+       JOIN products p ON p.id = sb.product_id
+       WHERE sb.org_id = ? AND sb.site_id IN (${placeholders})
+       ORDER BY net_position ASC`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       reportType: params.reportType,
@@ -202,17 +202,16 @@ export function buildScopedReport(
   }
 
   if (params.reportType === 'project_performance') {
-    const rows = db
-      .prepare(
-        `SELECT pr.code, pr.name, s.code AS site_code, pr.government_dept, pr.status, pr.budget_inr,
-                COALESCE((SELECT SUM(po.total_amount) FROM purchase_orders po WHERE po.project_id = pr.id), 0) AS committed_po_inr,
-                pr.start_date, pr.end_date
-         FROM projects pr
-         JOIN sites s ON s.id = pr.site_id
-         WHERE pr.org_id = ? AND pr.site_id IN (${placeholders})
-         ORDER BY pr.start_date DESC`
-      )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT pr.code, pr.name, s.code AS site_code, pr.government_dept, pr.status, pr.budget_inr,
+              COALESCE((SELECT SUM(po.total_amount) FROM purchase_orders po WHERE po.project_id = pr.id), 0) AS committed_po_inr,
+              pr.start_date, pr.end_date
+       FROM projects pr
+       JOIN sites s ON s.id = pr.site_id
+       WHERE pr.org_id = ? AND pr.site_id IN (${placeholders})
+       ORDER BY pr.start_date DESC`,
+      [ctx.orgId, ...siteIds]
+    );
 
     return {
       reportType: params.reportType,
@@ -226,7 +225,7 @@ export function buildScopedReport(
   throw new AppError(422, 'INVALID_REPORT_TYPE', `Unsupported report type: ${params.reportType}`);
 }
 
-export function reportToCsv(report: ReturnType<typeof buildScopedReport>): string {
+export function reportToCsv(report: Awaited<ReturnType<typeof buildScopedReport>>): string {
   const esc = (v: unknown) => {
     const s = v === null || v === undefined ? '' : String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -236,7 +235,7 @@ export function reportToCsv(report: ReturnType<typeof buildScopedReport>): strin
   return [header, ...lines].join('\n');
 }
 
-export async function reportToXlsxBuffer(report: ReturnType<typeof buildScopedReport>): Promise<Buffer> {
+export async function reportToXlsxBuffer(report: Awaited<ReturnType<typeof buildScopedReport>>): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Apex Supply Chain Control Tower V1.0';
   workbook.created = new Date();
@@ -257,7 +256,7 @@ export async function reportToXlsxBuffer(report: ReturnType<typeof buildScopedRe
   return Buffer.from(arrayBuffer);
 }
 
-export async function reportToPdfBuffer(report: ReturnType<typeof buildScopedReport>): Promise<Buffer> {
+export async function reportToPdfBuffer(report: Awaited<ReturnType<typeof buildScopedReport>>): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 36 });
     const chunks: Buffer[] = [];
@@ -274,7 +273,7 @@ export async function reportToPdfBuffer(report: ReturnType<typeof buildScopedRep
     const colWidth = 760 / Math.max(cols.length, 1);
 
     doc.fontSize(9).fillColor('#0F766E');
-    let y = doc.y;
+    const y = doc.y;
     cols.forEach((c, idx) => {
       doc.text(c, 36 + idx * colWidth, y, { width: colWidth - 6, ellipsis: true });
     });

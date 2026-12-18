@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import { withTransaction } from '../db/connection.js';
+import type { DbClient } from '../db/client.js';
 import { assertRecordSiteAccess, resolveScopedSiteIds, sqlInPlaceholders } from '../auth/rbac.js';
 import { recordAuditEvent } from './audit.js';
 import { applyStockEvent } from './inventory.js';
@@ -29,28 +28,24 @@ function addDaysIso(baseIso: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function generateCandidateOptions(
-  db: DatabaseSync,
+export async function generateCandidateOptions(
+  db: DbClient,
   ctx: UserSessionContext,
   exceptionId: string,
   asOfIso: string
-): { exceptionId: string; options: CandidateOption[]; scenarioNote: string } {
-  const exc = db
-    .prepare('SELECT * FROM exceptions WHERE id = ?')
-    .get(exceptionId) as
-    | {
-        id: string;
-        org_id: string;
-        site_id: string;
-        exception_type: string;
-        product_id: string | null;
-        shortage_qty: number;
-        evidence_json: string;
-      }
-    | undefined;
+): Promise<{ exceptionId: string; options: CandidateOption[]; scenarioNote: string }> {
+  const exc = await db.queryOne<{
+    id: string;
+    org_id: string;
+    site_id: string;
+    exception_type: string;
+    product_id: string | null;
+    shortage_qty: number;
+    evidence_json: string;
+  }>('SELECT * FROM exceptions WHERE id = ?', [exceptionId]);
 
   if (!exc) throw new AppError(404, 'NOT_FOUND', 'Exception not found.');
-  assertRecordSiteAccess(db, ctx, exc.org_id, exc.site_id, 'exception', exceptionId);
+  await assertRecordSiteAccess(db, ctx, exc.org_id, exc.site_id, 'exception', exceptionId);
 
   const evidence = JSON.parse(exc.evidence_json) as Record<string, unknown>;
   const targetQty = Math.max(Number(exc.shortage_qty || 0), 10);
@@ -58,21 +53,20 @@ export function generateCandidateOptions(
 
   if (exc.product_id) {
     // 1. Inter-site Stock Transfer
-    const siblingBalances = db
-      .prepare(
-        `SELECT sb.*, s.code AS site_code, s.name AS site_name
-         FROM stock_balances sb
-         JOIN sites s ON s.id = sb.site_id
-         WHERE sb.org_id = ? AND sb.product_id = ? AND sb.site_id != ? AND s.active = 1`
-      )
-      .all(exc.org_id, exc.product_id, exc.site_id) as Array<{
+    const siblingBalances = await db.queryAll<{
       site_id: string;
       site_code: string;
       site_name: string;
       usable_qty: number;
       reserved_qty: number;
       protected_min_qty: number;
-    }>;
+    }>(
+      `SELECT sb.*, s.code AS site_code, s.name AS site_name
+       FROM stock_balances sb
+       JOIN sites s ON s.id = sb.site_id
+       WHERE sb.org_id = ? AND sb.product_id = ? AND sb.site_id != ? AND s.active = 1`,
+      [exc.org_id, exc.product_id, exc.site_id]
+    );
 
     for (const sib of siblingBalances) {
       const hasSourceGrant = ctx.grantedSiteIds.includes(sib.site_id);
@@ -114,7 +108,7 @@ export function generateCandidateOptions(
       } else {
         const covered = Math.min(targetQty, transferable);
         const residual = Math.max(0, targetQty - covered);
-        const transferCost = covered * 925; // e.g., 20 * 925 = INR 18,500
+        const transferCost = covered * 925;
         options.push({
           optionKey: `transfer:${sib.site_id}`,
           optionType: 'TRANSFER_STOCK',
@@ -143,20 +137,7 @@ export function generateCandidateOptions(
     }
 
     // 2. Expedite existing open PO
-    const openLines = db
-      .prepare(
-        `SELECT po.id AS po_id, po.po_number, pol.id AS po_line_id, pol.due_date, pol.unit_cost,
-                (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS open_qty,
-                sup.name AS supplier_name
-         FROM purchase_order_lines pol
-         JOIN purchase_orders po ON po.id = pol.po_id
-         JOIN suppliers sup ON sup.id = po.supplier_id
-         WHERE po.org_id = ? AND po.site_id = ? AND pol.product_id = ?
-           AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
-           AND (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) > 0
-         ORDER BY pol.due_date ASC`
-      )
-      .all(exc.org_id, exc.site_id, exc.product_id) as Array<{
+    const openLines = await db.queryAll<{
       po_id: string;
       po_number: string;
       po_line_id: string;
@@ -164,7 +145,19 @@ export function generateCandidateOptions(
       unit_cost: number;
       open_qty: number;
       supplier_name: string;
-    }>;
+    }>(
+      `SELECT po.id AS po_id, po.po_number, pol.id AS po_line_id, pol.due_date, pol.unit_cost,
+              (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS open_qty,
+              sup.name AS supplier_name
+       FROM purchase_order_lines pol
+       JOIN purchase_orders po ON po.id = pol.po_id
+       JOIN suppliers sup ON sup.id = po.supplier_id
+       WHERE po.org_id = ? AND po.site_id = ? AND pol.product_id = ?
+         AND po.status IN ('Issued', 'Acknowledged', 'Partially Received')
+         AND (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) > 0
+       ORDER BY pol.due_date ASC`,
+      [exc.org_id, exc.site_id, exc.product_id]
+    );
 
     for (const line of openLines) {
       const covered = Math.min(targetQty, line.open_qty);
@@ -188,15 +181,7 @@ export function generateCandidateOptions(
     }
 
     // 3. Alternate Supplier options (Qualified + Ineligible)
-    const supplierItems = db
-      .prepare(
-        `SELECT si.*, sup.supplier_code, sup.name AS supplier_name, sup.qualification_status
-         FROM supplier_items si
-         JOIN suppliers sup ON sup.id = si.supplier_id
-         WHERE si.org_id = ? AND si.product_id = ? AND sup.active = 1
-         ORDER BY si.lead_days ASC, si.unit_price ASC`
-      )
-      .all(exc.org_id, exc.product_id) as Array<{
+    const supplierItems = await db.queryAll<{
       id: string;
       supplier_id: string;
       supplier_code: string;
@@ -209,7 +194,14 @@ export function generateCandidateOptions(
       capacity_units: number;
       valid_until: string;
       approved_flag: number;
-    }>;
+    }>(
+      `SELECT si.*, sup.supplier_code, sup.name AS supplier_name, sup.qualification_status
+       FROM supplier_items si
+       JOIN suppliers sup ON sup.id = si.supplier_id
+       WHERE si.org_id = ? AND si.product_id = ? AND sup.active = 1
+       ORDER BY si.lead_days ASC, si.unit_price ASC`,
+      [exc.org_id, exc.product_id]
+    );
 
     for (const si of supplierItems) {
       const rawNeed = Math.max(targetQty, si.moq);
@@ -315,8 +307,8 @@ export function generateCandidateOptions(
   };
 }
 
-export function createDecisionDraft(
-  db: DatabaseSync,
+export async function createDecisionDraft(
+  db: DbClient,
   ctx: UserSessionContext,
   exceptionId: string,
   input: {
@@ -331,56 +323,57 @@ export function createDecisionDraft(
     optionPayload?: Record<string, unknown>;
   }
 ) {
-  const exc = db
-    .prepare('SELECT * FROM exceptions WHERE id = ?')
-    .get(exceptionId) as
-    | { id: string; org_id: string; site_id: string; evidence_json: string }
-    | undefined;
+  const exc = await db.queryOne<{ id: string; org_id: string; site_id: string; evidence_json: string }>(
+    'SELECT * FROM exceptions WHERE id = ?',
+    [exceptionId]
+  );
   if (!exc) throw new AppError(404, 'NOT_FOUND', 'Exception not found.');
-  assertRecordSiteAccess(db, ctx, exc.org_id, exc.site_id, 'exception', exceptionId);
+  await assertRecordSiteAccess(db, ctx, exc.org_id, exc.site_id, 'exception', exceptionId);
 
   if (!input.rationale?.trim()) {
     throw new AppError(422, 'VALIDATION_ERROR', 'Rationale is required for a corrective proposal.');
   }
 
-  return withTransaction(db, () => {
+  const decisionId = await db.transaction(async (tx) => {
     const id = crypto.randomUUID();
     const snapshotId = `SNAP-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const now = new Date().toISOString();
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO decisions (
         id, org_id, site_id, exception_id, revision, option_type, option_title, option_payload_json,
         expected_arrival, qty_covered, remaining_shortage, known_cost_inr, assumptions,
         evidence_snapshot_id, evidence_snapshot_json, rationale, status, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Draft', ?, ?, ?)`
-    ).run(
-      id,
-      exc.org_id,
-      exc.site_id,
-      exceptionId,
-      input.optionType,
-      input.optionTitle,
-      JSON.stringify(input.optionPayload ?? {}),
-      input.expectedArrival,
-      input.qtyCovered,
-      input.remainingShortage,
-      input.knownCostInr,
-      input.assumptions,
-      snapshotId,
-      exc.evidence_json,
-      input.rationale.trim(),
-      ctx.userId,
-      now,
-      now
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Draft', ?, ?, ?)`,
+      [
+        id,
+        exc.org_id,
+        exc.site_id,
+        exceptionId,
+        input.optionType,
+        input.optionTitle,
+        JSON.stringify(input.optionPayload ?? {}),
+        input.expectedArrival,
+        input.qtyCovered,
+        input.remainingShortage,
+        input.knownCostInr,
+        input.assumptions,
+        snapshotId,
+        exc.evidence_json,
+        input.rationale.trim(),
+        ctx.userId,
+        now,
+        now,
+      ]
     );
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, note, created_at)
-       VALUES (?, ?, ?, 'DECISION_DRAFTED', ?, ?, ?)`
-    ).run(crypto.randomUUID(), exc.org_id, exceptionId, ctx.userId, input.optionTitle, now);
+       VALUES (?, ?, ?, 'DECISION_DRAFTED', ?, ?, ?)`,
+      [crypto.randomUUID(), exc.org_id, exceptionId, ctx.userId, input.optionTitle, now]
+    );
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: exc.org_id,
       siteId: exc.site_id,
       actorId: ctx.userId,
@@ -391,16 +384,18 @@ export function createDecisionDraft(
       details: { exceptionId, optionType: input.optionType, costInr: input.knownCostInr },
     });
 
-    return getDecisionDetail(db, ctx, id);
+    return id;
   });
+
+  return getDecisionDetail(db, ctx, decisionId);
 }
 
-export function listDecisions(
-  db: DatabaseSync,
+export async function listDecisions(
+  db: DbClient,
   ctx: UserSessionContext,
   query: { siteId?: string; status?: string }
 ) {
-  const siteIds = resolveScopedSiteIds(db, ctx, query.siteId, 'decision');
+  const siteIds = await resolveScopedSiteIds(db, ctx, query.siteId, 'decision');
   const placeholders = sqlInPlaceholders(siteIds);
   const params: (string | number)[] = [ctx.orgId, ...siteIds];
   let where = `WHERE d.org_id = ? AND d.site_id IN (${placeholders})`;
@@ -410,76 +405,78 @@ export function listDecisions(
     params.push(query.status);
   }
 
-  const rows = db
-    .prepare(
-      `SELECT d.*, e.title AS exception_title, e.severity AS exception_severity, e.shortage_qty,
-              e.exception_type, e.status AS exception_status, s.code AS site_code,
-              uc.display_name AS created_by_name, us.display_name AS submitted_by_name,
-              ue.display_name AS confirmed_by_name
-       FROM decisions d
-       JOIN exceptions e ON e.id = d.exception_id
-       JOIN sites s ON s.id = d.site_id
-       LEFT JOIN users uc ON uc.id = d.created_by
-       LEFT JOIN users us ON us.id = d.submitted_by
-       LEFT JOIN users ue ON ue.id = d.execution_confirmed_by
-       ${where}
-       ORDER BY d.updated_at DESC`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
+  const rows = await db.queryAll<Record<string, unknown>>(
+    `SELECT d.*, e.title AS exception_title, e.severity AS exception_severity, e.shortage_qty,
+            e.exception_type, e.status AS exception_status, s.code AS site_code,
+            uc.display_name AS created_by_name, us.display_name AS submitted_by_name,
+            ue.display_name AS confirmed_by_name
+     FROM decisions d
+     JOIN exceptions e ON e.id = d.exception_id
+     JOIN sites s ON s.id = d.site_id
+     LEFT JOIN users uc ON uc.id = d.created_by
+     LEFT JOIN users us ON us.id = d.submitted_by
+     LEFT JOIN users ue ON ue.id = d.execution_confirmed_by
+     ${where}
+     ORDER BY d.updated_at DESC`,
+    params
+  );
 
-  const reviewStmt = db.prepare(
-    `SELECT dr.*, u.display_name AS reviewer_name
-     FROM decision_reviews dr LEFT JOIN users u ON u.id = dr.reviewer_id
-     WHERE dr.decision_id = ? ORDER BY dr.reviewed_at DESC`
+  const items = await Promise.all(
+    rows.map(async (r) => {
+      const reviews = await db.queryAll<Record<string, unknown>>(
+        `SELECT dr.*, u.display_name AS reviewer_name
+         FROM decision_reviews dr LEFT JOIN users u ON u.id = dr.reviewer_id
+         WHERE dr.decision_id = ? ORDER BY dr.reviewed_at DESC`,
+        [r.id as string]
+      );
+      return {
+        ...r,
+        optionPayload: JSON.parse(r.option_payload_json as string),
+        evidenceSnapshot: JSON.parse(r.evidence_snapshot_json as string),
+        reviews,
+      };
+    })
   );
 
   return {
-    items: rows.map((r) => ({
-      ...r,
-      optionPayload: JSON.parse(r.option_payload_json as string),
-      evidenceSnapshot: JSON.parse(r.evidence_snapshot_json as string),
-      reviews: reviewStmt.all(r.id as string),
-    })),
+    items,
     scopeSites: siteIds,
   };
 }
 
-export function getDecisionDetail(
-  db: DatabaseSync,
+export async function getDecisionDetail(
+  db: DbClient,
   ctx: UserSessionContext,
   decisionId: string
 ) {
-  const row = db
-    .prepare(
-      `SELECT d.*, e.title AS exception_title, e.severity AS exception_severity, e.status AS exception_status,
-              e.product_id, s.code AS site_code,
-              uc.display_name AS created_by_name, us.display_name AS submitted_by_name
-       FROM decisions d
-       JOIN exceptions e ON e.id = d.exception_id
-       JOIN sites s ON s.id = d.site_id
-       LEFT JOIN users uc ON uc.id = d.created_by
-       LEFT JOIN users us ON us.id = d.submitted_by
-       WHERE d.id = ?`
-    )
-    .get(decisionId) as Record<string, unknown> | undefined;
+  const row = await db.queryOne<Record<string, unknown>>(
+    `SELECT d.*, e.title AS exception_title, e.severity AS exception_severity, e.status AS exception_status,
+            e.product_id, s.code AS site_code,
+            uc.display_name AS created_by_name, us.display_name AS submitted_by_name
+     FROM decisions d
+     JOIN exceptions e ON e.id = d.exception_id
+     JOIN sites s ON s.id = d.site_id
+     LEFT JOIN users uc ON uc.id = d.created_by
+     LEFT JOIN users us ON us.id = d.submitted_by
+     WHERE d.id = ?`,
+    [decisionId]
+  );
 
   if (!row) throw new AppError(404, 'NOT_FOUND', 'Decision not found.');
-  assertRecordSiteAccess(db, ctx, row.org_id as string, row.site_id as string, 'decision', decisionId);
+  await assertRecordSiteAccess(db, ctx, row.org_id as string, row.site_id as string, 'decision', decisionId);
 
-  const reviews = db
-    .prepare(
-      `SELECT dr.*, u.display_name AS reviewer_name
-       FROM decision_reviews dr LEFT JOIN users u ON u.id = dr.reviewer_id
-       WHERE dr.decision_id = ? ORDER BY dr.reviewed_at DESC`
-    )
-    .all(decisionId);
-  const executions = db
-    .prepare(
-      `SELECT ex.*, u.display_name AS executor_name
-       FROM executions ex LEFT JOIN users u ON u.id = ex.executor_id
-       WHERE ex.decision_id = ? ORDER BY ex.created_at DESC`
-    )
-    .all(decisionId);
+  const reviews = await db.queryAll<Record<string, unknown>>(
+    `SELECT dr.*, u.display_name AS reviewer_name
+     FROM decision_reviews dr LEFT JOIN users u ON u.id = dr.reviewer_id
+     WHERE dr.decision_id = ? ORDER BY dr.reviewed_at DESC`,
+    [decisionId]
+  );
+  const executions = await db.queryAll<Record<string, unknown>>(
+    `SELECT ex.*, u.display_name AS executor_name
+     FROM executions ex LEFT JOIN users u ON u.id = ex.executor_id
+     WHERE ex.decision_id = ? ORDER BY ex.created_at DESC`,
+    [decisionId]
+  );
 
   return {
     decision: {
@@ -492,8 +489,8 @@ export function getDecisionDetail(
   };
 }
 
-export function transitionDecision(
-  db: DatabaseSync,
+export async function transitionDecision(
+  db: DbClient,
   ctx: UserSessionContext,
   decisionId: string,
   input: {
@@ -504,29 +501,25 @@ export function transitionDecision(
     rationale?: string;
   }
 ) {
-  return withTransaction(db, () => {
-    const dec = db
-      .prepare('SELECT * FROM decisions WHERE id = ?')
-      .get(decisionId) as
-      | {
-          id: string;
-          org_id: string;
-          site_id: string;
-          exception_id: string;
-          revision: number;
-          option_type: string;
-          option_title: string;
-          option_payload_json: string;
-          qty_covered: number;
-          known_cost_inr: number;
-          status: string;
-          created_by: string;
-          submitted_by: string | null;
-        }
-      | undefined;
+  await db.transaction(async (tx) => {
+    const dec = await tx.queryOne<{
+      id: string;
+      org_id: string;
+      site_id: string;
+      exception_id: string;
+      revision: number;
+      option_type: string;
+      option_title: string;
+      option_payload_json: string;
+      qty_covered: number;
+      known_cost_inr: number;
+      status: string;
+      created_by: string;
+      submitted_by: string | null;
+    }>('SELECT * FROM decisions WHERE id = ?', [decisionId]);
 
     if (!dec) throw new AppError(404, 'NOT_FOUND', 'Decision not found.');
-    assertRecordSiteAccess(db, ctx, dec.org_id, dec.site_id, 'decision', decisionId);
+    await assertRecordSiteAccess(tx, ctx, dec.org_id, dec.site_id, 'decision', decisionId);
 
     if (dec.revision !== input.expectedRevision) {
       throw new AppError(
@@ -546,30 +539,33 @@ export function transitionDecision(
       if (dec.status !== 'Draft') {
         throw new AppError(409, 'INVALID_TRANSITION', `Cannot submit decision from status ${dec.status}.`);
       }
-      db.prepare(
-        `UPDATE decisions SET status = 'Submitted', submitted_by = ?, submitted_at = ?, updated_at = ? WHERE id = ?`
-      ).run(ctx.userId, now, now, decisionId);
-
-      db.prepare(
-        `UPDATE exceptions SET status = 'Action Pending', revision = revision + 1, updated_at = ? WHERE id = ?`
-      ).run(now, dec.exception_id);
-
-      db.prepare(
-        `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, to_status, note, created_at)
-         VALUES (?, ?, ?, 'DECISION_SUBMITTED', ?, 'Action Pending', ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        dec.org_id,
-        dec.exception_id,
-        ctx.userId,
-        `Submitted revision ${dec.revision}: ${dec.option_title}`,
-        now
+      await tx.execute(
+        `UPDATE decisions SET status = 'Submitted', submitted_by = ?, submitted_at = ?, updated_at = ? WHERE id = ?`,
+        [ctx.userId, now, now, decisionId]
       );
 
-      notifySiteRoleUsers(db, {
+      await tx.execute(`UPDATE exceptions SET status = 'Action Pending', revision = revision + 1, updated_at = ? WHERE id = ?`, [
+        now,
+        dec.exception_id,
+      ]);
+
+      await tx.execute(
+        `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, to_status, note, created_at)
+         VALUES (?, ?, ?, 'DECISION_SUBMITTED', ?, 'Action Pending', ?, ?)`,
+        [
+          crypto.randomUUID(),
+          dec.org_id,
+          dec.exception_id,
+          ctx.userId,
+          `Submitted revision ${dec.revision}: ${dec.option_title}`,
+          now,
+        ]
+      );
+
+      await notifySiteRoleUsers(tx, {
         orgId: dec.org_id,
         siteId: dec.site_id,
-        roles: ['operations_approver'],
+        roles: ['operations_approver', 'super_admin'],
         notificationType: 'DECISION_SUBMITTED',
         title: `Approval needed: ${dec.option_title}`,
         body: `Submitted by ${ctx.displayName} (est. cost INR ${dec.known_cost_inr.toLocaleString('en-IN')})`,
@@ -577,7 +573,7 @@ export function transitionDecision(
         dedupeKey: `dec_sub:${decisionId}:r${dec.revision}`,
       });
 
-      recordAuditEvent(db, {
+      await recordAuditEvent(tx, {
         orgId: dec.org_id,
         siteId: dec.site_id,
         actorId: ctx.userId,
@@ -589,7 +585,7 @@ export function transitionDecision(
       });
     } else if (input.action === 'approve' || input.action === 'reject') {
       if (!ctx.canApprove && !ctx.capabilities.includes('decisions:approve')) {
-        recordAuditEvent(db, {
+        await recordAuditEvent(tx, {
           orgId: dec.org_id,
           siteId: dec.site_id,
           actorId: ctx.userId,
@@ -606,7 +602,7 @@ export function transitionDecision(
       }
       // Enforce separation of duties: no self-approval
       if (dec.created_by === ctx.userId || dec.submitted_by === ctx.userId) {
-        recordAuditEvent(db, {
+        await recordAuditEvent(tx, {
           orgId: dec.org_id,
           siteId: dec.site_id,
           actorId: ctx.userId,
@@ -634,7 +630,7 @@ export function transitionDecision(
       }
       // Authority limit check for approval
       if (input.action === 'approve' && dec.known_cost_inr > ctx.approvalLimitInr) {
-        recordAuditEvent(db, {
+        await recordAuditEvent(tx, {
           orgId: dec.org_id,
           siteId: dec.site_id,
           actorId: ctx.userId,
@@ -657,34 +653,37 @@ export function transitionDecision(
       const outcome = input.action === 'approve' ? 'APPROVED' : 'REJECTED';
       const nextStatus = input.action === 'approve' ? 'Approved' : 'Rejected';
 
-      db.prepare(
+      await tx.execute(
         `INSERT INTO decision_reviews (id, org_id, decision_id, decision_revision, outcome, reviewer_id, reason, reviewed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(crypto.randomUUID(), dec.org_id, decisionId, dec.revision, outcome, ctx.userId, input.reason.trim(), now);
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [crypto.randomUUID(), dec.org_id, decisionId, dec.revision, outcome, ctx.userId, input.reason.trim(), now]
+      );
 
-      db.prepare('UPDATE decisions SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, decisionId);
+      await tx.execute('UPDATE decisions SET status = ?, updated_at = ? WHERE id = ?', [nextStatus, now, decisionId]);
 
       if (input.action === 'reject') {
-        db.prepare(
-          `UPDATE exceptions SET status = 'Investigating', revision = revision + 1, updated_at = ? WHERE id = ?`
-        ).run(now, dec.exception_id);
+        await tx.execute(`UPDATE exceptions SET status = 'Investigating', revision = revision + 1, updated_at = ? WHERE id = ?`, [
+          now,
+          dec.exception_id,
+        ]);
       }
 
-      db.prepare(
+      await tx.execute(
         `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        dec.org_id,
-        dec.exception_id,
-        `DECISION_${outcome}`,
-        ctx.userId,
-        `${outcome} rev ${dec.revision}: ${input.reason.trim()}`,
-        now
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          dec.org_id,
+          dec.exception_id,
+          `DECISION_${outcome}`,
+          ctx.userId,
+          `${outcome} rev ${dec.revision}: ${input.reason.trim()}`,
+          now,
+        ]
       );
 
       if (dec.submitted_by) {
-        createNotification(db, {
+        await createNotification(tx, {
           orgId: dec.org_id,
           siteId: dec.site_id,
           userId: dec.submitted_by,
@@ -696,7 +695,7 @@ export function transitionDecision(
         });
       }
 
-      recordAuditEvent(db, {
+      await recordAuditEvent(tx, {
         orgId: dec.org_id,
         siteId: dec.site_id,
         actorId: ctx.userId,
@@ -710,9 +709,10 @@ export function transitionDecision(
       if (!['Rejected', 'Draft'].includes(dec.status)) {
         throw new AppError(409, 'INVALID_TRANSITION', 'Only Rejected or Draft decisions can be revised.');
       }
-      db.prepare(
-        `UPDATE decisions SET status = 'Draft', revision = revision + 1, rationale = COALESCE(?, rationale), updated_at = ? WHERE id = ?`
-      ).run(input.rationale?.trim() || null, now, decisionId);
+      await tx.execute(
+        `UPDATE decisions SET status = 'Draft', revision = revision + 1, rationale = COALESCE(?, rationale), updated_at = ? WHERE id = ?`,
+        [input.rationale?.trim() || null, now, decisionId]
+      );
     } else if (input.action === 'execute' || input.action === 'confirm') {
       if (!ctx.capabilities.includes('decisions:execute')) {
         throw new AppError(403, 'FORBIDDEN_ACTION', 'User is not authorized to record decision execution.');
@@ -721,15 +721,21 @@ export function transitionDecision(
         throw new AppError(409, 'INVALID_TRANSITION', `Decision must be Approved before execution (current: ${dec.status}).`);
       }
 
-      // Revalidate material conditions before execution!
+      // Revalidate material conditions before execution
       if (dec.option_type === 'TRANSFER_STOCK' && typeof payload.sourceSiteId === 'string') {
-        const excRow = db.prepare('SELECT product_id FROM exceptions WHERE id = ?').get(dec.exception_id) as { product_id: string | null };
+        const excRow = await tx.queryOne<{ product_id: string | null }>('SELECT product_id FROM exceptions WHERE id = ?', [
+          dec.exception_id,
+        ]);
         if (excRow?.product_id) {
-          const srcBal = db
-            .prepare('SELECT usable_qty, reserved_qty, protected_min_qty FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?')
-            .get(dec.org_id, payload.sourceSiteId, excRow.product_id) as
-            | { usable_qty: number; reserved_qty: number; protected_min_qty: number }
-            | undefined;
+          const srcBal = await tx.queryOne<{
+            usable_qty: number;
+            reserved_qty: number;
+            protected_min_qty: number;
+          }>('SELECT usable_qty, reserved_qty, protected_min_qty FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?', [
+            dec.org_id,
+            payload.sourceSiteId,
+            excRow.product_id,
+          ]);
           const transferable = srcBal ? srcBal.usable_qty - srcBal.reserved_qty - srcBal.protected_min_qty : 0;
           if (transferable < dec.qty_covered) {
             throw new AppError(
@@ -739,9 +745,8 @@ export function transitionDecision(
             );
           }
 
-          // Execute local simulated stock transfer movement!
           const execKey = `exec:${decisionId}:r${dec.revision}`;
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: dec.org_id,
             siteId: payload.sourceSiteId,
             productId: excRow.product_id,
@@ -752,7 +757,7 @@ export function transitionDecision(
             sourceKey: `${execKey}:out`,
             actorId: ctx.userId,
           });
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: dec.org_id,
             siteId: dec.site_id,
             productId: excRow.product_id,
@@ -767,42 +772,46 @@ export function transitionDecision(
       }
 
       const execRef = input.executionRef?.trim() || `LOC-CONF-${decisionId.slice(0, 6).toUpperCase()}-R${dec.revision}`;
-      db.prepare(
-        `INSERT OR IGNORE INTO executions (
+      await tx.execute(
+        `INSERT INTO executions (
           id, org_id, decision_id, decision_revision, status, mode, execution_ref, executor_id, confirmation_notes, revalidated_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'CONFIRMED', 'LOCAL_SIMULATED', ?, ?, ?, ?, ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        dec.org_id,
-        decisionId,
-        dec.revision,
-        execRef,
-        ctx.userId,
-        input.reason?.trim() || 'Local execution confirmation recorded',
-        now,
-        now,
-        now
+        ) VALUES (?, ?, ?, ?, 'CONFIRMED', 'LOCAL_SIMULATED', ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          dec.org_id,
+          decisionId,
+          dec.revision,
+          execRef,
+          ctx.userId,
+          input.reason?.trim() || 'Local execution confirmation recorded',
+          now,
+          now,
+          now,
+        ]
       );
 
-      db.prepare(
+      await tx.execute(
         `UPDATE decisions
          SET status = 'Confirmed', execution_ref = ?, execution_confirmed_by = ?, execution_confirmed_at = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(execRef, ctx.userId, now, now, decisionId);
-
-      db.prepare(
-        `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, note, created_at)
-         VALUES (?, ?, ?, 'EXECUTION_CONFIRMED', ?, ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        dec.org_id,
-        dec.exception_id,
-        ctx.userId,
-        `Execution confirmed (${execRef}): ${input.reason?.trim() || dec.option_title}`,
-        now
+         WHERE id = ?`,
+        [execRef, ctx.userId, now, now, decisionId]
       );
 
-      recordAuditEvent(db, {
+      await tx.execute(
+        `INSERT INTO exception_events (id, org_id, exception_id, event_type, actor_id, note, created_at)
+         VALUES (?, ?, ?, 'EXECUTION_CONFIRMED', ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          dec.org_id,
+          dec.exception_id,
+          ctx.userId,
+          `Execution confirmed (${execRef}): ${input.reason?.trim() || dec.option_title}`,
+          now,
+        ]
+      );
+
+      await recordAuditEvent(tx, {
         orgId: dec.org_id,
         siteId: dec.site_id,
         actorId: ctx.userId,
@@ -813,7 +822,7 @@ export function transitionDecision(
         details: { executionRef: execRef, mode: 'LOCAL_SIMULATED' },
       });
     }
-
-    return getDecisionDetail(db, ctx, decisionId);
   });
+
+  return getDecisionDetail(db, ctx, decisionId);
 }

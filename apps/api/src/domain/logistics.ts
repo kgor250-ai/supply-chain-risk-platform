@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { withTransaction } from '../db/connection.js';
 import { assertRecordSiteAccess, resolveScopedSiteIds, sqlInPlaceholders } from '../auth/rbac.js';
 import { recordAuditEvent } from './audit.js';
@@ -13,8 +13,8 @@ const STATUS_ORDER: Record<string, number> = {
   Cancelled: 5,
 };
 
-export function listShipments(
-  db: DatabaseSync,
+export async function listShipments(
+  db: DbClient,
   ctx: UserSessionContext,
   query: {
     siteId?: string;
@@ -23,10 +23,10 @@ export function listShipments(
     limit?: number;
   }
 ) {
-  const siteIds = resolveScopedSiteIds(db, ctx, query.siteId, 'shipment');
+  const siteIds = await resolveScopedSiteIds(db, ctx, query.siteId, 'shipment');
   const placeholders = sqlInPlaceholders(siteIds);
   const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 100);
-  const params: (string | number)[] = [ctx.orgId, ...siteIds];
+  const params: unknown[] = [ctx.orgId, ...siteIds];
   let where = `WHERE sh.org_id = ? AND sh.site_id IN (${placeholders})`;
 
   if (query.status && query.status !== 'all') {
@@ -40,37 +40,36 @@ export function listShipments(
   }
   params.push(limit);
 
-  const items = db
-    .prepare(
-      `SELECT sh.*, s.code AS site_code, s.name AS site_name, po.po_number
-       FROM shipments sh
-       JOIN sites s ON s.id = sh.site_id
-       LEFT JOIN purchase_orders po ON po.id = sh.po_id
-       ${where}
-       ORDER BY sh.eta ASC`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
+  const items = await db.queryAll<Record<string, unknown>>(
+    `SELECT sh.*, s.code AS site_code, s.name AS site_name, po.po_number
+     FROM shipments sh
+     JOIN sites s ON s.id = sh.site_id
+     LEFT JOIN purchase_orders po ON po.id = sh.po_id
+     ${where}
+     ORDER BY sh.eta ASC
+     LIMIT ?`,
+    params
+  );
 
   return { items, scopeSites: siteIds };
 }
 
-export function getShipmentDetail(
-  db: DatabaseSync,
+export async function getShipmentDetail(
+  db: DbClient,
   ctx: UserSessionContext,
   shipmentId: string
 ) {
-  const shipment = db
-    .prepare(
-      `SELECT sh.*, s.code AS site_code, s.name AS site_name, po.po_number, po.status AS po_status
-       FROM shipments sh
-       JOIN sites s ON s.id = sh.site_id
-       LEFT JOIN purchase_orders po ON po.id = sh.po_id
-       WHERE sh.id = ?`
-    )
-    .get(shipmentId) as Record<string, unknown> | undefined;
+  const shipment = await db.queryOne<Record<string, unknown>>(
+    `SELECT sh.*, s.code AS site_code, s.name AS site_name, po.po_number, po.status AS po_status
+     FROM shipments sh
+     JOIN sites s ON s.id = sh.site_id
+     LEFT JOIN purchase_orders po ON po.id = sh.po_id
+     WHERE sh.id = ?`,
+    [shipmentId]
+  );
 
   if (!shipment) throw new AppError(404, 'NOT_FOUND', 'Shipment not found.');
-  assertRecordSiteAccess(
+  await assertRecordSiteAccess(
     db,
     ctx,
     shipment.org_id as string,
@@ -79,27 +78,25 @@ export function getShipmentDetail(
     shipmentId
   );
 
-  const lines = db
-    .prepare(
-      `SELECT sl.*, p.sku, p.name AS product_name, p.base_uom, pol.due_date AS po_due_date
-       FROM shipment_lines sl
-       JOIN products p ON p.id = sl.product_id
-       LEFT JOIN purchase_order_lines pol ON pol.id = sl.po_line_id
-       WHERE sl.shipment_id = ?`
-    )
-    .all(shipmentId) as Array<Record<string, unknown>>;
+  const lines = await db.queryAll<Record<string, unknown>>(
+    `SELECT sl.*, p.sku, p.name AS product_name, p.base_uom, pol.due_date AS po_due_date
+     FROM shipment_lines sl
+     JOIN products p ON p.id = sl.product_id
+     LEFT JOIN purchase_order_lines pol ON pol.id = sl.po_line_id
+     WHERE sl.shipment_id = ?`,
+    [shipmentId]
+  );
 
-  const events = db
-    .prepare(
-      `SELECT * FROM shipment_events WHERE shipment_id = ? ORDER BY event_time ASC, ingested_at ASC`
-    )
-    .all(shipmentId) as Array<Record<string, unknown>>;
+  const events = await db.queryAll<Record<string, unknown>>(
+    `SELECT * FROM shipment_events WHERE shipment_id = ? ORDER BY event_time ASC, ingested_at ASC`,
+    [shipmentId]
+  );
 
   return { shipment, lines, events };
 }
 
-export function createShipment(
-  db: DatabaseSync,
+export async function createShipment(
+  db: DbClient,
   ctx: UserSessionContext,
   input: {
     siteId: string;
@@ -110,53 +107,47 @@ export function createShipment(
     lines: Array<{ productId: string; poLineId?: string; qty: number }>;
   }
 ) {
-  assertRecordSiteAccess(db, ctx, ctx.orgId, input.siteId, 'shipment', 'new');
+  await assertRecordSiteAccess(db, ctx, ctx.orgId, input.siteId, 'shipment', 'new');
   if (!input.carrier?.trim() || !input.trackingRef?.trim() || !input.eta) {
     throw new AppError(422, 'VALIDATION_ERROR', 'Carrier, trackingRef, and eta are required.');
   }
 
-  return withTransaction(db, () => {
+  return withTransaction(db, async (tx) => {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await tx.execute(
       `INSERT INTO shipments (
         id, org_id, site_id, po_id, carrier, tracking_ref, eta, status, last_milestone_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Planned', ?, ?, ?)`
-    ).run(
-      id,
-      ctx.orgId,
-      input.siteId,
-      input.poId ?? null,
-      input.carrier.trim(),
-      input.trackingRef.trim(),
-      input.eta,
-      now,
-      now,
-      now
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Planned', ?, ?, ?)`,
+      [
+        id,
+        ctx.orgId,
+        input.siteId,
+        input.poId ?? null,
+        input.carrier.trim(),
+        input.trackingRef.trim(),
+        input.eta,
+        now,
+        now,
+        now,
+      ]
     );
 
     for (const line of input.lines ?? []) {
-      db.prepare(
+      await tx.execute(
         `INSERT INTO shipment_lines (id, org_id, shipment_id, po_line_id, product_id, qty)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(crypto.randomUUID(), ctx.orgId, id, line.poLineId ?? null, line.productId, line.qty);
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [crypto.randomUUID(), ctx.orgId, id, line.poLineId ?? null, line.productId, line.qty]
+      );
     }
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO shipment_events (id, org_id, shipment_id, event_type, event_time, ingested_at, source_key, location, notes)
-       VALUES (?, ?, ?, 'Planned', ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      ctx.orgId,
-      id,
-      now,
-      now,
-      `shp_create:${id}`,
-      'Origin Hub',
-      'Shipment planned'
+       VALUES (?, ?, ?, 'Planned', ?, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), ctx.orgId, id, now, now, `shp_create:${id}`, 'Origin Hub', 'Shipment planned']
     );
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       siteId: input.siteId,
       actorId: ctx.userId,
@@ -167,12 +158,12 @@ export function createShipment(
       details: { trackingRef: input.trackingRef, carrier: input.carrier },
     });
 
-    return getShipmentDetail(db, ctx, id);
+    return getShipmentDetail(tx, ctx, id);
   });
 }
 
-export function addShipmentMilestone(
-  db: DatabaseSync,
+export async function addShipmentMilestone(
+  db: DbClient,
   ctx: UserSessionContext,
   shipmentId: string,
   input: {
@@ -185,56 +176,52 @@ export function addShipmentMilestone(
     updatedEta?: string;
   }
 ) {
-  return withTransaction(db, () => {
-    const sh = db
-      .prepare('SELECT * FROM shipments WHERE id = ?')
-      .get(shipmentId) as
-      | {
-          id: string;
-          org_id: string;
-          site_id: string;
-          status: string;
-          last_milestone_at: string;
-          eta: string;
-        }
-      | undefined;
+  return withTransaction(db, async (tx) => {
+    const sh = await tx.queryOne<{
+      id: string;
+      org_id: string;
+      site_id: string;
+      status: string;
+      last_milestone_at: string;
+      eta: string;
+    }>('SELECT * FROM shipments WHERE id = ?', [shipmentId]);
 
     if (!sh) throw new AppError(404, 'NOT_FOUND', 'Shipment not found.');
-    assertRecordSiteAccess(db, ctx, sh.org_id, sh.site_id, 'shipment', shipmentId);
+    await assertRecordSiteAccess(tx, ctx, sh.org_id, sh.site_id, 'shipment', shipmentId);
 
-    const dup = db
-      .prepare('SELECT id FROM shipment_events WHERE org_id = ? AND source_key = ?')
-      .get(ctx.orgId, input.sourceReference) as { id: string } | undefined;
+    const dup = await tx.queryOne<{ id: string }>(
+      'SELECT id FROM shipment_events WHERE org_id = ? AND source_key = ?',
+      [ctx.orgId, input.sourceReference]
+    );
     if (dup) {
-      return getShipmentDetail(db, ctx, shipmentId);
+      return getShipmentDetail(tx, ctx, shipmentId);
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await tx.execute(
       `INSERT INTO shipment_events (
         id, org_id, shipment_id, event_type, event_time, ingested_at, source_key, location, evidence_ref, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      ctx.orgId,
-      shipmentId,
-      input.eventType,
-      input.eventTime,
-      now,
-      input.sourceReference,
-      input.location ?? null,
-      input.evidenceRef ?? null,
-      input.notes ?? null
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        ctx.orgId,
+        shipmentId,
+        input.eventType,
+        input.eventTime,
+        now,
+        input.sourceReference,
+        input.location ?? null,
+        input.evidenceRef ?? null,
+        input.notes ?? null,
+      ]
     );
 
-    // Event ordering rule: late-arriving historical events retain original eventTime but cannot silently regress confirmed status.
     let nextStatus = sh.status;
     const isLifecycleStatus = input.eventType in STATUS_ORDER;
     if (isLifecycleStatus) {
       if (sh.status === 'Delivered' || sh.status === 'Cancelled') {
-        // Confirmed terminal state cannot regress
         nextStatus = sh.status;
-      } else if (STATUS_ORDER[input.eventType] >= STATUS_ORDER[sh.status]) {
+      } else if (STATUS_ORDER[input.eventType] >= (STATUS_ORDER[sh.status] ?? 0)) {
         nextStatus = input.eventType;
       }
     }
@@ -243,21 +230,22 @@ export function addShipmentMilestone(
       input.eventTime > sh.last_milestone_at ? input.eventTime : sh.last_milestone_at;
     const nextEta = input.updatedEta ?? sh.eta;
 
-    db.prepare(
+    await tx.execute(
       `UPDATE shipments
        SET status = ?, last_milestone_at = ?, eta = ?,
            delivery_evidence_ref = COALESCE(?, delivery_evidence_ref), updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextStatus,
-      nextLastMilestone,
-      nextEta,
-      input.eventType === 'Delivered' ? (input.evidenceRef ?? `POD-${shipmentId.slice(0, 8)}`) : null,
-      now,
-      shipmentId
+       WHERE id = ?`,
+      [
+        nextStatus,
+        nextLastMilestone,
+        nextEta,
+        input.eventType === 'Delivered' ? (input.evidenceRef ?? `POD-${shipmentId.slice(0, 8)}`) : null,
+        now,
+        shipmentId,
+      ]
     );
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       siteId: sh.site_id,
       actorId: ctx.userId,
@@ -273,6 +261,6 @@ export function addShipmentMilestone(
       },
     });
 
-    return getShipmentDetail(db, ctx, shipmentId);
+    return getShipmentDetail(tx, ctx, shipmentId);
   });
 }

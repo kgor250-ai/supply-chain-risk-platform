@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { withTransaction } from '../db/connection.js';
 import { recordAuditEvent } from './audit.js';
 import { AppError, type UserSessionContext } from './types.js';
@@ -7,32 +7,35 @@ import { assertRecordSiteAccess, resolveScopedSiteIds, sqlInPlaceholders } from 
 
 export type StockBucket = 'usable' | 'reserved' | 'quarantined' | 'inbound';
 
-export function ensureStockBalanceRow(
-  db: DatabaseSync,
+export async function ensureStockBalanceRow(
+  db: DbClient,
   orgId: string,
   siteId: string,
   productId: string,
   asOf: string
-): void {
-  const existing = db
-    .prepare('SELECT id FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?')
-    .get(orgId, siteId, productId) as { id: string } | undefined;
+): Promise<void> {
+  const existing = await db.queryOne<{ id: string }>(
+    'SELECT id FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?',
+    [orgId, siteId, productId]
+  );
   if (!existing) {
-    const product = db
-      .prepare('SELECT safety_stock_default FROM products WHERE id = ? AND org_id = ?')
-      .get(productId, orgId) as { safety_stock_default: number } | undefined;
+    const product = await db.queryOne<{ safety_stock_default: number }>(
+      'SELECT safety_stock_default FROM products WHERE id = ? AND org_id = ?',
+      [productId, orgId]
+    );
     const safety = product?.safety_stock_default ?? 0;
-    db.prepare(
+    await db.execute(
       `INSERT INTO stock_balances (
         id, org_id, site_id, product_id, usable_qty, reserved_qty, quarantined_qty, inbound_qty,
         safety_stock_qty, protected_min_qty, as_of, updated_at
-      ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`
-    ).run(crypto.randomUUID(), orgId, siteId, productId, safety, safety, asOf, asOf);
+      ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), orgId, siteId, productId, safety, safety, asOf, asOf]
+    );
   }
 }
 
-export function applyStockEvent(
-  db: DatabaseSync,
+export async function applyStockEvent(
+  db: DbClient,
   params: {
     orgId: string;
     siteId: string;
@@ -44,34 +47,37 @@ export function applyStockEvent(
     sourceKey: string;
     actorId: string;
   }
-): { eventId: string; balance: Record<string, unknown>; duplicate: boolean } {
-  const existingEvent = db
-    .prepare('SELECT id FROM stock_events WHERE org_id = ? AND source_key = ?')
-    .get(params.orgId, params.sourceKey) as { id: string } | undefined;
+): Promise<{ eventId: string; balance: Record<string, unknown>; duplicate: boolean }> {
+  const existingEvent = await db.queryOne<{ id: string }>(
+    'SELECT id FROM stock_events WHERE org_id = ? AND source_key = ?',
+    [params.orgId, params.sourceKey]
+  );
 
   if (existingEvent) {
-    const balance = db
-      .prepare('SELECT * FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?')
-      .get(params.orgId, params.siteId, params.productId) as Record<string, unknown>;
+    const balance = (await db.queryOne<Record<string, unknown>>(
+      'SELECT * FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?',
+      [params.orgId, params.siteId, params.productId]
+    ))!;
     return { eventId: existingEvent.id, balance, duplicate: true };
   }
 
-  ensureStockBalanceRow(db, params.orgId, params.siteId, params.productId, params.eventTime);
+  await ensureStockBalanceRow(db, params.orgId, params.siteId, params.productId, params.eventTime);
 
-  const bal = db
-    .prepare('SELECT * FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?')
-    .get(params.orgId, params.siteId, params.productId) as {
+  const bal = (await db.queryOne<{
     id: string;
     usable_qty: number;
     reserved_qty: number;
     quarantined_qty: number;
     inbound_qty: number;
-  };
+  }>(
+    'SELECT * FROM stock_balances WHERE org_id = ? AND site_id = ? AND product_id = ?',
+    [params.orgId, params.siteId, params.productId]
+  ))!;
 
-  let usable = bal.usable_qty;
-  let reserved = bal.reserved_qty;
-  let quarantined = bal.quarantined_qty;
-  let inbound = bal.inbound_qty;
+  let usable = Number(bal.usable_qty);
+  let reserved = Number(bal.reserved_qty);
+  let quarantined = Number(bal.quarantined_qty);
+  let inbound = Number(bal.inbound_qty);
 
   if (params.bucket === 'usable') usable += params.delta;
   if (params.bucket === 'reserved') reserved += params.delta;
@@ -96,39 +102,42 @@ export function applyStockEvent(
   const eventId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO stock_events (
       id, org_id, site_id, product_id, bucket, delta, reason, event_time, source_key, actor_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    eventId,
-    params.orgId,
-    params.siteId,
-    params.productId,
-    params.bucket,
-    params.delta,
-    params.reason,
-    params.eventTime,
-    params.sourceKey,
-    params.actorId,
-    now
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      eventId,
+      params.orgId,
+      params.siteId,
+      params.productId,
+      params.bucket,
+      params.delta,
+      params.reason,
+      params.eventTime,
+      params.sourceKey,
+      params.actorId,
+      now,
+    ]
   );
 
-  db.prepare(
+  await db.execute(
     `UPDATE stock_balances
      SET usable_qty = ?, reserved_qty = ?, quarantined_qty = ?, inbound_qty = ?, as_of = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(usable, reserved, quarantined, inbound, params.eventTime, now, bal.id);
+     WHERE id = ?`,
+    [usable, reserved, quarantined, inbound, params.eventTime, now, bal.id]
+  );
 
-  const updated = db
-    .prepare('SELECT * FROM stock_balances WHERE id = ?')
-    .get(bal.id) as Record<string, unknown>;
+  const updated = (await db.queryOne<Record<string, unknown>>(
+    'SELECT * FROM stock_balances WHERE id = ?',
+    [bal.id]
+  ))!;
 
   return { eventId, balance: updated, duplicate: false };
 }
 
-export function listInventory(
-  db: DatabaseSync,
+export async function listInventory(
+  db: DbClient,
   ctx: UserSessionContext,
   query: {
     siteId?: string;
@@ -137,10 +146,10 @@ export function listInventory(
     limit?: number;
   }
 ) {
-  const siteIds = resolveScopedSiteIds(db, ctx, query.siteId, 'inventory');
+  const siteIds = await resolveScopedSiteIds(db, ctx, query.siteId, 'inventory');
   const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 100);
   const placeholders = sqlInPlaceholders(siteIds);
-  const params: (string | number)[] = [ctx.orgId, ...siteIds];
+  const params: unknown[] = [ctx.orgId, ...siteIds];
   let where = `WHERE sb.org_id = ? AND sb.site_id IN (${placeholders})`;
 
   if (query.search?.trim()) {
@@ -157,28 +166,27 @@ export function listInventory(
 
   params.push(limit);
 
-  const rows = db
-    .prepare(
-      `SELECT
-        sb.*,
-        (sb.usable_qty - sb.reserved_qty) AS available_qty,
-        (sb.usable_qty + sb.quarantined_qty) AS physical_qty,
-        s.code AS site_code,
-        s.name AS site_name,
-        p.sku,
-        p.name AS product_name,
-        p.category,
-        p.base_uom,
-        p.unit_cost,
-        p.currency
-      FROM stock_balances sb
-      JOIN sites s ON s.id = sb.site_id
-      JOIN products p ON p.id = sb.product_id
-      ${where}
-      ORDER BY s.code ASC, p.sku ASC
-      LIMIT ?`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
+  const rows = await db.queryAll<Record<string, unknown>>(
+    `SELECT
+      sb.*,
+      (sb.usable_qty - sb.reserved_qty) AS available_qty,
+      (sb.usable_qty + sb.quarantined_qty) AS physical_qty,
+      s.code AS site_code,
+      s.name AS site_name,
+      p.sku,
+      p.name AS product_name,
+      p.category,
+      p.base_uom,
+      p.unit_cost,
+      p.currency
+    FROM stock_balances sb
+    JOIN sites s ON s.id = sb.site_id
+    JOIN products p ON p.id = sb.product_id
+    ${where}
+    ORDER BY s.code ASC, p.sku ASC
+    LIMIT ?`,
+    params
+  );
 
   return {
     items: rows,
@@ -187,44 +195,42 @@ export function listInventory(
   };
 }
 
-export function getInventoryLedger(
-  db: DatabaseSync,
+export async function getInventoryLedger(
+  db: DbClient,
   ctx: UserSessionContext,
   siteId: string,
   productId: string
 ) {
-  assertRecordSiteAccess(db, ctx, ctx.orgId, siteId, 'inventory', `${siteId}:${productId}`);
-  const balance = db
-    .prepare(
-      `SELECT sb.*, (sb.usable_qty - sb.reserved_qty) AS available_qty, (sb.usable_qty + sb.quarantined_qty) AS physical_qty,
-              s.code AS site_code, s.name AS site_name, p.sku, p.name AS product_name, p.base_uom, p.unit_cost, p.currency
-       FROM stock_balances sb
-       JOIN sites s ON s.id = sb.site_id
-       JOIN products p ON p.id = sb.product_id
-       WHERE sb.org_id = ? AND sb.site_id = ? AND sb.product_id = ?`
-    )
-    .get(ctx.orgId, siteId, productId) as Record<string, unknown> | undefined;
+  await assertRecordSiteAccess(db, ctx, ctx.orgId, siteId, 'inventory', `${siteId}:${productId}`);
+  const balance = await db.queryOne<Record<string, unknown>>(
+    `SELECT sb.*, (sb.usable_qty - sb.reserved_qty) AS available_qty, (sb.usable_qty + sb.quarantined_qty) AS physical_qty,
+            s.code AS site_code, s.name AS site_name, p.sku, p.name AS product_name, p.base_uom, p.unit_cost, p.currency
+     FROM stock_balances sb
+     JOIN sites s ON s.id = sb.site_id
+     JOIN products p ON p.id = sb.product_id
+     WHERE sb.org_id = ? AND sb.site_id = ? AND sb.product_id = ?`,
+    [ctx.orgId, siteId, productId]
+  );
 
   if (!balance) {
     throw new AppError(404, 'NOT_FOUND', 'Stock balance not found for SKU and site.');
   }
 
-  const events = db
-    .prepare(
-      `SELECT se.*, u.display_name AS actor_name
-       FROM stock_events se
-       LEFT JOIN users u ON u.id = se.actor_id
-       WHERE se.org_id = ? AND se.site_id = ? AND se.product_id = ?
-       ORDER BY se.event_time DESC, se.created_at DESC
-       LIMIT 100`
-    )
-    .all(ctx.orgId, siteId, productId) as Array<Record<string, unknown>>;
+  const events = await db.queryAll<Record<string, unknown>>(
+    `SELECT se.*, u.display_name AS actor_name
+     FROM stock_events se
+     LEFT JOIN users u ON u.id = se.actor_id
+     WHERE se.org_id = ? AND se.site_id = ? AND se.product_id = ?
+     ORDER BY se.event_time DESC, se.created_at DESC
+     LIMIT 100`,
+    [ctx.orgId, siteId, productId]
+  );
 
   return { balance, events };
 }
 
-export function postInventoryAdjustment(
-  db: DatabaseSync,
+export async function postInventoryAdjustment(
+  db: DbClient,
   ctx: UserSessionContext,
   input: {
     siteId: string;
@@ -236,7 +242,7 @@ export function postInventoryAdjustment(
     releaseQuarantine?: boolean;
   }
 ) {
-  assertRecordSiteAccess(db, ctx, ctx.orgId, input.siteId, 'inventory_adjustment', input.productId);
+  await assertRecordSiteAccess(db, ctx, ctx.orgId, input.siteId, 'inventory_adjustment', input.productId);
   if (!input.reason?.trim()) {
     throw new AppError(422, 'VALIDATION_ERROR', 'Adjustment reason is required.', {
       reason: 'Provide an operational reason for the stock event.',
@@ -248,12 +254,12 @@ export function postInventoryAdjustment(
     });
   }
 
-  return withTransaction(db, () => {
+  return withTransaction(db, async (tx) => {
     const now = new Date().toISOString();
     const baseKey = input.sourceKey ?? `adj:${ctx.userId}:${crypto.randomUUID()}`;
 
     if (input.releaseQuarantine && input.delta > 0) {
-      applyStockEvent(db, {
+      await applyStockEvent(tx, {
         orgId: ctx.orgId,
         siteId: input.siteId,
         productId: input.productId,
@@ -264,7 +270,7 @@ export function postInventoryAdjustment(
         sourceKey: `${baseKey}:q_out`,
         actorId: ctx.userId,
       });
-      const res = applyStockEvent(db, {
+      const res = await applyStockEvent(tx, {
         orgId: ctx.orgId,
         siteId: input.siteId,
         productId: input.productId,
@@ -275,7 +281,7 @@ export function postInventoryAdjustment(
         sourceKey: `${baseKey}:u_in`,
         actorId: ctx.userId,
       });
-      recordAuditEvent(db, {
+      await recordAuditEvent(tx, {
         orgId: ctx.orgId,
         siteId: input.siteId,
         actorId: ctx.userId,
@@ -288,7 +294,7 @@ export function postInventoryAdjustment(
       return res;
     }
 
-    const res = applyStockEvent(db, {
+    const res = await applyStockEvent(tx, {
       orgId: ctx.orgId,
       siteId: input.siteId,
       productId: input.productId,
@@ -300,7 +306,7 @@ export function postInventoryAdjustment(
       actorId: ctx.userId,
     });
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       siteId: input.siteId,
       actorId: ctx.userId,

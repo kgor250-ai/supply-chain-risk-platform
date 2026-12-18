@@ -6,6 +6,7 @@ import { StatusBadge } from '../components/StatusBadge';
 export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserUpdate: (u: SessionUser) => void }) {
   const [displayName, setDisplayName] = useState(user.displayName);
   const [phone, setPhone] = useState(user.phone ?? '');
+  const [jobTitle, setJobTitle] = useState(user.jobTitle ?? '');
   const [department, setDepartment] = useState(user.department ?? '');
   const [companyName, setCompanyName] = useState(user.companyName ?? '');
   const [address, setAddress] = useState(user.address ?? '');
@@ -13,10 +14,6 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
   const [stateName, setStateName] = useState(user.state ?? '');
   const [pinCode, setPinCode] = useState(user.pinCode ?? '');
   const [mfaEnabled, setMfaEnabled] = useState(Boolean(user.mfaEnabled));
-
-  const [verifyTokenInput, setVerifyTokenInput] = useState('');
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
 
   const [loginHistory, setLoginHistory] = useState<Array<Record<string, unknown>>>([]);
   const [saving, setSaving] = useState(false);
@@ -26,6 +23,7 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
   useEffect(() => {
     setDisplayName(user.displayName);
     setPhone(user.phone ?? '');
+    setJobTitle(user.jobTitle ?? '');
     setDepartment(user.department ?? '');
     setCompanyName(user.companyName ?? '');
     setAddress(user.address ?? '');
@@ -56,6 +54,7 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
         body: JSON.stringify({
           displayName: displayName.trim(),
           phone: phone.trim(),
+          jobTitle: jobTitle.trim(),
           department: department.trim(),
           companyName: companyName.trim(),
           address: address.trim(),
@@ -66,7 +65,7 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
         }),
       });
       onUserUpdate(res.user);
-      setMsg('Profile, company details, and security preferences saved.');
+      setMsg('Profile, organization contact details, and security preferences saved.');
     } catch (err) {
       setError(err);
     } finally {
@@ -74,40 +73,11 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
     }
   };
 
-  const verifyEmail = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const logoutAllDevices = async () => {
     setError(null);
-    setMsg(null);
     try {
-      await apiRequest('/auth/verify-email', {
-        method: 'POST',
-        body: JSON.stringify({ token: verifyTokenInput.trim() }),
-      });
-      const me = await apiRequest<{ user: SessionUser }>('/me');
-      onUserUpdate(me.user);
-      setVerifyTokenInput('');
-      setMsg('Email verified successfully.');
-    } catch (err) {
-      setError(err);
-    }
-  };
-
-  const changePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setMsg(null);
-    if (newPassword.length < 8) {
-      setError(new Error('New password must be at least 8 characters.'));
-      return;
-    }
-    try {
-      const res = await apiRequest<{ message: string }>('/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      setCurrentPassword('');
-      setNewPassword('');
-      setMsg(res.message);
+      await apiRequest('/auth/logout-all', { method: 'POST', body: JSON.stringify({}) });
+      window.location.href = '/login';
     } catch (err) {
       setError(err);
     }
@@ -124,9 +94,9 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
             <div>
               <h2 className="card-title">User Profile &amp; Contact Details</h2>
               <p className="card-subtitle">
-                Account Type: <span className="badge badge-low">{user.isDemo ? 'Demo Persona' : 'Registered Account'}</span> · Email:{' '}
+                Account Type: <span className="badge badge-low">{user.isDemo ? 'Demo Persona' : 'Verified Enterprise User'}</span> · Email:{' '}
                 <span className={`badge ${user.emailVerified ? 'badge-ok' : 'badge-high'}`}>
-                  {user.emailVerified ? 'Verified' : 'Verification Pending'}
+                  {user.emailVerified ? 'OTP Verified' : 'Pending'}
                 </span>
               </p>
             </div>
@@ -135,7 +105,7 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
           <form onSubmit={saveProfile} className="form-grid">
             <div className="two-col">
               <div className="field">
-                <label htmlFor="prof-email">Email</label>
+                <label htmlFor="prof-email">Verified Email</label>
                 <input id="prof-email" className="input mono" value={user.email} disabled />
               </div>
               <div className="field">
@@ -145,23 +115,27 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
             </div>
             <div className="two-col">
               <div className="field">
-                <label htmlFor="prof-phone">Phone Number</label>
+                <label htmlFor="prof-phone">Mobile Number</label>
                 <input id="prof-phone" className="input" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+91-9800000000" />
               </div>
               <div className="field">
-                <label htmlFor="prof-dept">Department</label>
-                <input id="prof-dept" className="input" value={department} onChange={(e) => setDepartment(e.target.value)} />
+                <label htmlFor="prof-title">Job Title</label>
+                <input id="prof-title" className="input" value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />
               </div>
             </div>
             <div className="two-col">
               <div className="field">
-                <label htmlFor="prof-company">Company / Organization</label>
-                <input id="prof-company" className="input" value={companyName} onChange={(e) => setCompanyName(e.target.value)} />
+                <label htmlFor="prof-dept">Department</label>
+                <input id="prof-dept" className="input" value={department} onChange={(e) => setDepartment(e.target.value)} />
               </div>
               <div className="field">
-                <label htmlFor="prof-role">Role &amp; Permitted Sites</label>
-                <input id="prof-role" className="input mono" value={`${user.role} (${user.grantedSites.map((s) => s.code).join(', ') || 'None'})`} disabled />
+                <label htmlFor="prof-company">Organization</label>
+                <input id="prof-company" className="input" value={companyName} onChange={(e) => setCompanyName(e.target.value)} />
               </div>
+            </div>
+            <div className="field">
+              <label htmlFor="prof-role">Role &amp; Permitted Sites</label>
+              <input id="prof-role" className="input mono" value={`${user.role} (${user.grantedSites.map((s) => s.code).join(', ') || 'None'})`} disabled />
             </div>
             <div className="field">
               <label htmlFor="prof-address">Address</label>
@@ -183,38 +157,24 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
             </div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
               <input type="checkbox" checked={mfaEnabled} onChange={(e) => setMfaEnabled(e.target.checked)} />
-              Enable Multi-Factor Authentication (MFA) on sign-in
+              Require second-factor authenticator verification after Email OTP
             </label>
             <button type="submit" className="btn btn-primary" disabled={saving}>
               {saving ? 'Saving...' : 'Save Profile Settings'}
             </button>
           </form>
-
-          {!user.emailVerified && (
-            <form onSubmit={verifyEmail} style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)', display: 'flex', gap: 8, alignItems: 'end' }}>
-              <div className="field" style={{ flex: 1 }}>
-                <label htmlFor="verify-tok">Email Verification Token</label>
-                <input id="verify-tok" className="input mono input-sm" value={verifyTokenInput} onChange={(e) => setVerifyTokenInput(e.target.value)} placeholder="Paste verification token" required />
-              </div>
-              <button type="submit" className="btn btn-sm">Verify Email</button>
-            </form>
-          )}
         </section>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <section className="card">
-            <h2 className="card-title" style={{ marginBottom: 10 }}>Change Password</h2>
-            <form onSubmit={changePassword} className="form-grid">
-              <div className="field">
-                <label htmlFor="cur-pw">Current Password</label>
-                <input id="cur-pw" type="password" className="input" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required />
-              </div>
-              <div className="field">
-                <label htmlFor="new-pw">New Password (min 8 chars)</label>
-                <input id="new-pw" type="password" className="input" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required minLength={8} />
-              </div>
-              <button type="submit" className="btn">Update Password</button>
-            </form>
+            <h2 className="card-title" style={{ marginBottom: 8 }}>Passwordless Security &amp; Sessions</h2>
+            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 12 }}>
+              Your account uses cryptographic single-use Email OTP codes backed by server-side session persistence.
+              {user.isPrivileged && ' Privileged accounts enforce additional second-factor MFA and approval controls.'}
+            </p>
+            <button type="button" className="btn" onClick={() => void logoutAllDevices()}>
+              Revoke &amp; Sign Out All Devices
+            </button>
           </section>
 
           <section className="card">
@@ -250,16 +210,18 @@ export function ProfilePage({ user, onUserUpdate }: { user: SessionUser; onUserU
       </div>
 
       <section className="card">
-        <h2 className="card-title" style={{ marginBottom: 10 }}>Login History</h2>
+        <h2 className="card-title" style={{ marginBottom: 10 }}>Authentication &amp; OTP Attempt History</h2>
         <div className="table-wrap" style={{ maxHeight: 260 }}>
           <table className="data-table">
             <thead>
-              <tr><th>Email</th><th>Outcome</th><th>Reason</th><th>Time</th></tr>
+              <tr><th>Email</th><th>Delivery</th><th>Verification</th><th>Outcome</th><th>Reason</th><th>Time</th></tr>
             </thead>
             <tbody>
               {loginHistory.map((h) => (
                 <tr key={String(h.id)}>
                   <td className="mono">{String(h.email)}</td>
+                  <td className="mono" style={{ fontSize: 12 }}>{String(h.email_delivery_status ?? '—')}</td>
+                  <td className="mono" style={{ fontSize: 12 }}>{String(h.verification_status ?? '—')}</td>
                   <td><StatusBadge status={String(h.outcome) === 'SUCCESS' ? 'COMPLETED' : 'REJECTED'} /></td>
                   <td>{String(h.reason ?? '—')}</td>
                   <td style={{ fontSize: 12 }}>{formatDateTimeIst(String(h.created_at))}</td>

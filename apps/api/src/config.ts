@@ -31,25 +31,44 @@ const candidateMigrations = [
 ];
 const migrationsDir = candidateMigrations.find((p) => fs.existsSync(p)) ?? candidateMigrations[2];
 
+const candidatePgMigrations = [
+  path.resolve(currentDir, '../migrations_pg'),
+  path.resolve(currentDir, '../../apps/api/migrations_pg'),
+  path.resolve(process.cwd(), 'apps/api/migrations_pg'),
+  '/var/task/apps/api/migrations_pg',
+];
+const pgMigrationsDir = candidatePgMigrations.find((p) => fs.existsSync(p)) ?? candidatePgMigrations[2];
+
+const nodeEnv = process.env.NODE_ENV ?? 'development';
+const isProduction = isServerlessRuntime || nodeEnv === 'production';
+
 export const config = {
-  nodeEnv: process.env.NODE_ENV ?? 'development',
+  nodeEnv,
+  isProduction,
+  isVercelRuntime,
+  isServerlessRuntime,
   port: Number(process.env.PORT ?? 4000),
   webOrigin: isServerlessRuntime ? true : (process.env.WEB_ORIGIN ?? 'http://localhost:5173'),
+  databaseUrl: (process.env.DATABASE_URL ?? '').trim(),
   sqliteDbPath: process.env.SQLITE_DB_PATH
     ? path.resolve(process.env.SQLITE_DB_PATH)
-    : isServerlessRuntime
-      ? '/tmp/pilot.db'
-      : path.join(rootDir, 'data', 'pilot.db'),
+    : path.join(rootDir, 'data', 'pilot.db'),
   storageDir: process.env.STORAGE_DIR
     ? path.resolve(process.env.STORAGE_DIR)
     : isServerlessRuntime
       ? '/tmp/storage'
       : path.join(rootDir, 'data', 'storage'),
-  sessionSecret: process.env.SESSION_SECRET ?? 'dev-local-pilot-session-secret-change-in-prod',
+  sessionSecret: process.env.AUTH_SECRET ?? process.env.SESSION_SECRET ?? 'dev-local-pilot-session-secret-change-in-prod',
+  otpSecret: process.env.OTP_SECRET ?? process.env.AUTH_SECRET ?? process.env.SESSION_SECRET ?? 'dev-local-pilot-otp-secret-change-in-prod',
+  privilegedMfaCode: (process.env.PRIVILEGED_MFA_CODE ?? '123456').trim(),
+  resendApiKey: (process.env.RESEND_API_KEY ?? '').trim(),
+  emailFrom: (process.env.EMAIL_FROM ?? '').trim(),
+  supportEmail: (process.env.SUPPORT_EMAIL ?? 'support@apex-supplychain.example').trim(),
   cookieSecure: process.env.COOKIE_SECURE === 'true' || isServerlessRuntime,
   defaultTimezone: process.env.DEFAULT_TIMEZONE ?? 'Asia/Kolkata',
   defaultCurrency: process.env.DEFAULT_CURRENCY ?? 'INR',
   demoAsOf: process.env.DEMO_AS_OF ?? '2026-12-15T07:20:00Z',
   enableDemoLogin: process.env.ENABLE_DEMO_LOGIN !== 'false',
   migrationsDir,
+  pgMigrationsDir,
 };

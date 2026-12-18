@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { config } from '../config.js';
 import { runMigrations, withTransaction } from '../db/connection.js';
 import { recordAuditEvent } from './audit.js';
@@ -9,8 +9,8 @@ import { buildScopedReport, reportToCsv, reportToPdfBuffer, reportToXlsxBuffer, 
 import { runRiskScan } from './risk.js';
 import { AppError, type UserSessionContext } from './types.js';
 
-export function enqueueOutboxJob(
-  db: DatabaseSync,
+export async function enqueueOutboxJob(
+  db: DbClient,
   params: {
     orgId: string;
     jobType: 'RISK_SCAN' | 'REPORT_EXPORT';
@@ -19,10 +19,11 @@ export function enqueueOutboxJob(
     payload: Record<string, unknown>;
     createdBy: string;
   }
-): { jobId: string; duplicate: boolean } {
-  const existing = db
-    .prepare('SELECT id FROM outbox_jobs WHERE org_id = ? AND dedupe_key = ?')
-    .get(params.orgId, params.dedupeKey) as { id: string } | undefined;
+): Promise<{ jobId: string; duplicate: boolean }> {
+  const existing = await db.queryOne<{ id: string }>(
+    'SELECT id FROM outbox_jobs WHERE org_id = ? AND dedupe_key = ?',
+    [params.orgId, params.dedupeKey]
+  );
 
   if (existing) {
     return { jobId: existing.id, duplicate: true };
@@ -30,34 +31,28 @@ export function enqueueOutboxJob(
 
   const jobId = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.execute(
     `INSERT INTO outbox_jobs (
       id, org_id, job_type, dedupe_key, correlation_id, payload_json, status, attempts, max_attempts, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, 3, ?, ?, ?)`
-  ).run(
-    jobId,
-    params.orgId,
-    params.jobType,
-    params.dedupeKey,
-    params.correlationId,
-    JSON.stringify(params.payload),
-    params.createdBy,
-    now,
-    now
+    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, 3, ?, ?, ?)`,
+    [
+      jobId,
+      params.orgId,
+      params.jobType,
+      params.dedupeKey,
+      params.correlationId,
+      JSON.stringify(params.payload),
+      params.createdBy,
+      now,
+      now,
+    ]
   );
 
   return { jobId, duplicate: false };
 }
 
-export async function processPendingJobsAsync(db: DatabaseSync, maxJobs = 10): Promise<number> {
-  const pending = db
-    .prepare(
-      `SELECT * FROM outbox_jobs
-       WHERE status = 'PENDING'
-       ORDER BY created_at ASC
-       LIMIT ?`
-    )
-    .all(maxJobs) as Array<{
+export async function processPendingJobsAsync(db: DbClient, maxJobs = 10): Promise<number> {
+  const pending = await db.queryAll<{
     id: string;
     org_id: string;
     job_type: string;
@@ -66,28 +61,34 @@ export async function processPendingJobsAsync(db: DatabaseSync, maxJobs = 10): P
     attempts: number;
     max_attempts: number;
     created_by: string;
-  }>;
+  }>(
+    `SELECT * FROM outbox_jobs
+     WHERE status = 'PENDING'
+     ORDER BY created_at ASC
+     LIMIT ?`,
+    [maxJobs]
+  );
 
   let processed = 0;
   for (const job of pending) {
     const now = new Date().toISOString();
-    const attempts = job.attempts + 1;
-    db.prepare("UPDATE outbox_jobs SET status = 'RUNNING', attempts = ?, updated_at = ? WHERE id = ?").run(
+    const attempts = Number(job.attempts) + 1;
+    await db.execute("UPDATE outbox_jobs SET status = 'RUNNING', attempts = ?, updated_at = ? WHERE id = ?", [
       attempts,
       now,
-      job.id
-    );
+      job.id,
+    ]);
 
     try {
       const payload = JSON.parse(job.payload_json) as Record<string, unknown>;
       let result: Record<string, unknown> = {};
 
       if (job.job_type === 'RISK_SCAN') {
-        result = runRiskScan(db, job.org_id, (payload.asOf as string) || config.demoAsOf, job.created_by);
+        result = await runRiskScan(db, job.org_id, (payload.asOf as string) || config.demoAsOf, job.created_by);
       } else if (job.job_type === 'REPORT_EXPORT') {
         const ctx = payload.sessionSnapshot as UserSessionContext;
         const format = (payload.format as string) || 'csv';
-        const report = buildScopedReport(db, ctx, {
+        const report = await buildScopedReport(db, ctx, {
           reportType: payload.reportType as ReportType,
           siteId: payload.siteId as string | undefined,
           severity: payload.severity as string | undefined,
@@ -120,17 +121,19 @@ export async function processPendingJobsAsync(db: DatabaseSync, maxJobs = 10): P
         throw new Error(`Unsupported job type ${job.job_type}`);
       }
 
-      db.prepare(
-        "UPDATE outbox_jobs SET status = 'COMPLETED', result_json = ?, last_error = NULL, updated_at = ? WHERE id = ?"
-      ).run(JSON.stringify(result), new Date().toISOString(), job.id);
+      await db.execute(
+        "UPDATE outbox_jobs SET status = 'COMPLETED', result_json = ?, last_error = NULL, updated_at = ? WHERE id = ?",
+        [JSON.stringify(result), new Date().toISOString(), job.id]
+      );
       processed++;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const nextStatus = attempts >= job.max_attempts ? 'DEAD_LETTER' : 'FAILED';
-      db.prepare(
-        'UPDATE outbox_jobs SET status = ?, last_error = ?, updated_at = ? WHERE id = ?'
-      ).run(nextStatus, msg, new Date().toISOString(), job.id);
-      recordAuditEvent(db, {
+      const nextStatus = attempts >= Number(job.max_attempts) ? 'DEAD_LETTER' : 'FAILED';
+      await db.execute(
+        'UPDATE outbox_jobs SET status = ?, last_error = ?, updated_at = ? WHERE id = ?',
+        [nextStatus, msg, new Date().toISOString(), job.id]
+      );
+      await recordAuditEvent(db, {
         orgId: job.org_id,
         actorId: job.created_by,
         action: 'OUTBOX_JOB_FAILED',
@@ -145,39 +148,15 @@ export async function processPendingJobsAsync(db: DatabaseSync, maxJobs = 10): P
   return processed;
 }
 
-export function processPendingJobs(db: DatabaseSync, maxJobs = 10): number {
-  const pending = db
-    .prepare(
-      `SELECT * FROM outbox_jobs
-       WHERE status = 'PENDING' AND job_type = 'RISK_SCAN'
-       ORDER BY created_at ASC
-       LIMIT ?`
-    )
-    .all(maxJobs) as Array<{
-    id: string;
-    org_id: string;
-    payload_json: string;
-    attempts: number;
-    created_by: string;
-  }>;
-
-  let processed = 0;
-  for (const job of pending) {
-    const now = new Date().toISOString();
-    const payload = JSON.parse(job.payload_json) as Record<string, unknown>;
-    const result = runRiskScan(db, job.org_id, (payload.asOf as string) || config.demoAsOf, job.created_by);
-    db.prepare(
-      "UPDATE outbox_jobs SET status = 'COMPLETED', attempts = ?, result_json = ?, last_error = NULL, updated_at = ? WHERE id = ?"
-    ).run(job.attempts + 1, JSON.stringify(result), now, job.id);
-    processed++;
-  }
-  return processed;
+export async function processPendingJobs(db: DbClient, maxJobs = 10): Promise<number> {
+  return processPendingJobsAsync(db, maxJobs);
 }
 
-export function getJobStatus(db: DatabaseSync, ctx: UserSessionContext, jobId: string) {
-  const job = db
-    .prepare('SELECT * FROM outbox_jobs WHERE id = ? AND org_id = ?')
-    .get(jobId, ctx.orgId) as Record<string, unknown> | undefined;
+export async function getJobStatus(db: DbClient, ctx: UserSessionContext, jobId: string) {
+  const job = await db.queryOne<Record<string, unknown>>(
+    'SELECT * FROM outbox_jobs WHERE id = ? AND org_id = ?',
+    [jobId, ctx.orgId]
+  );
   if (!job) throw new AppError(404, 'NOT_FOUND', 'Job not found.');
   return {
     id: job.id,
@@ -192,16 +171,18 @@ export function getJobStatus(db: DatabaseSync, ctx: UserSessionContext, jobId: s
   };
 }
 
-export function retryFailedJob(db: DatabaseSync, ctx: UserSessionContext, jobId: string) {
-  return withTransaction(db, () => {
-    const job = db
-      .prepare('SELECT * FROM outbox_jobs WHERE id = ? AND org_id = ?')
-      .get(jobId, ctx.orgId) as { id: string; status: string } | undefined;
+export async function retryFailedJob(db: DbClient, ctx: UserSessionContext, jobId: string) {
+  return withTransaction(db, async (tx) => {
+    const job = await tx.queryOne<{ id: string; status: string }>(
+      'SELECT * FROM outbox_jobs WHERE id = ? AND org_id = ?',
+      [jobId, ctx.orgId]
+    );
     if (!job) throw new AppError(404, 'NOT_FOUND', 'Job not found.');
-    db.prepare(
-      "UPDATE outbox_jobs SET status = 'PENDING', attempts = 0, last_error = NULL, updated_at = ? WHERE id = ?"
-    ).run(new Date().toISOString(), jobId);
-    recordAuditEvent(db, {
+    await tx.execute(
+      "UPDATE outbox_jobs SET status = 'PENDING', attempts = 0, last_error = NULL, updated_at = ? WHERE id = ?",
+      [new Date().toISOString(), jobId]
+    );
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       action: 'OUTBOX_JOB_RETRIED',

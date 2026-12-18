@@ -7,20 +7,31 @@ export interface SiteSummary {
 }
 
 export interface SessionUser {
+  sessionId?: string;
   userId: string;
   email: string;
   displayName: string;
   phone?: string | null;
+  jobTitle?: string | null;
   department?: string | null;
+  profileImageUrl?: string | null;
   companyName?: string | null;
   address?: string | null;
   city?: string | null;
   state?: string | null;
   pinCode?: string | null;
   isDemo?: boolean;
+  isPrivileged?: boolean;
+  onboardingStatus?: string;
+  onboardingRequired?: boolean;
   orgId: string;
   orgName: string;
   orgSlug: string;
+  orgCode?: string | null;
+  orgVerificationStatus?: string;
+  orgIndustry?: string | null;
+  orgWorkspaceMode?: string;
+  orgInterests?: string[];
   defaultCurrency: string;
   defaultTimezone: string;
   dataMode: string;

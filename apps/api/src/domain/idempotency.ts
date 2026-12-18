@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { AppError } from './types.js';
 
 export function canonicalHash(payload: unknown): string {
@@ -18,8 +18,8 @@ export function canonicalHash(payload: unknown): string {
   return crypto.createHash('sha256').update(stableStringify(payload)).digest('hex');
 }
 
-export function checkIdempotency(
-  db: DatabaseSync,
+export async function checkIdempotency(
+  db: DbClient,
   params: {
     orgId: string;
     actorId: string;
@@ -27,7 +27,7 @@ export function checkIdempotency(
     idempotencyKey: string | undefined;
     payload: unknown;
   }
-): { hit: true; status: number; body: unknown } | { hit: false; key: string; hash: string } {
+): Promise<{ hit: true; status: number; body: unknown } | { hit: false; key: string; hash: string }> {
   const key = params.idempotencyKey?.trim();
   if (!key) {
     throw new AppError(
@@ -37,15 +37,12 @@ export function checkIdempotency(
     );
   }
   const hash = canonicalHash(params.payload);
-  const existing = db
-    .prepare(
-      `SELECT request_hash, response_status, response_json
-       FROM idempotency_records
-       WHERE org_id = ? AND actor_id = ? AND route_key = ? AND idempotency_key = ?`
-    )
-    .get(params.orgId, params.actorId, params.routeKey, key) as
-    | { request_hash: string; response_status: number; response_json: string }
-    | undefined;
+  const existing = await db.queryOne<{ request_hash: string; response_status: number; response_json: string }>(
+    `SELECT request_hash, response_status, response_json
+     FROM idempotency_records
+     WHERE org_id = ? AND actor_id = ? AND route_key = ? AND idempotency_key = ?`,
+    [params.orgId, params.actorId, params.routeKey, key]
+  );
 
   if (existing) {
     if (existing.request_hash !== hash) {
@@ -64,8 +61,8 @@ export function checkIdempotency(
   return { hit: false, key, hash };
 }
 
-export function saveIdempotencyResult(
-  db: DatabaseSync,
+export async function saveIdempotencyResult(
+  db: DbClient,
   params: {
     orgId: string;
     actorId: string;
@@ -75,20 +72,21 @@ export function saveIdempotencyResult(
     status: number;
     body: unknown;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.execute(
     `INSERT INTO idempotency_records (
       id, org_id, actor_id, route_key, idempotency_key, request_hash, response_status, response_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    crypto.randomUUID(),
-    params.orgId,
-    params.actorId,
-    params.routeKey,
-    params.idempotencyKey,
-    params.requestHash,
-    params.status,
-    JSON.stringify(params.body),
-    new Date().toISOString()
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+    [
+      crypto.randomUUID(),
+      params.orgId,
+      params.actorId,
+      params.routeKey,
+      params.idempotencyKey,
+      params.requestHash,
+      params.status,
+      JSON.stringify(params.body),
+      new Date().toISOString(),
+    ]
   );
 }

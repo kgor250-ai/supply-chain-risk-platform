@@ -1,8 +1,8 @@
 import type { FastifyRequest } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/client.js';
 import { recordAuditEvent } from '../domain/audit.js';
 import { AppError, type Capability, type UserSessionContext } from '../domain/types.js';
-import { loadSessionContext, SESSION_COOKIE_NAME, verifySessionToken } from './session.js';
+import { loadSessionContext, SESSION_COOKIE_NAME, validateSessionToken } from './session.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -11,14 +11,29 @@ declare module 'fastify' {
   }
 }
 
-export function authenticateRequest(db: DatabaseSync, req: FastifyRequest): UserSessionContext {
+export async function authenticateSessionOnly(db: DbClient, req: FastifyRequest): Promise<UserSessionContext> {
   const token = req.cookies?.[SESSION_COOKIE_NAME];
-  const payload = verifySessionToken(token);
+  const payload = await validateSessionToken(db, token);
   if (!payload) {
     throw new AppError(401, 'UNAUTHENTICATED', 'Authentication required. Please sign in.');
   }
-  const ctx = loadSessionContext(db, payload.userId, payload.orgId, payload.csrfToken);
+  const ctx = await loadSessionContext(db, payload.userId, payload.orgId, payload.csrfToken, payload.sid);
   req.sessionUser = ctx;
+  return ctx;
+}
+
+export async function authenticateRequest(db: DbClient, req: FastifyRequest): Promise<UserSessionContext> {
+  const ctx = await authenticateSessionOnly(db, req);
+  if (ctx.onboardingRequired || !ctx.orgId) {
+    if (ctx.onboardingStatus === 'PENDING_APPROVAL') {
+      throw new AppError(
+        403,
+        'ACCOUNT_PENDING_APPROVAL',
+        'Your organization membership or privileged account is awaiting administrator approval.'
+      );
+    }
+    throw new AppError(403, 'ONBOARDING_REQUIRED', 'Complete organization onboarding before accessing workspace data.');
+  }
   return ctx;
 }
 
@@ -31,25 +46,27 @@ export function requireCsrf(req: FastifyRequest, ctx: UserSessionContext): void 
   }
 }
 
-export function requireCapability(
-  db: DatabaseSync,
+export async function requireCapability(
+  db: DbClient,
   ctx: UserSessionContext,
   capability: Capability,
   entityType: string,
   entityId?: string | null,
   siteId?: string | null
-): void {
+): Promise<void> {
   if (!ctx.capabilities.includes(capability)) {
-    recordAuditEvent(db, {
-      orgId: ctx.orgId,
-      siteId,
-      actorId: ctx.userId,
-      action: `CAPABILITY_DENIED:${capability}`,
-      entityType,
-      entityId,
-      outcome: 'DENIED',
-      details: { role: ctx.role, requiredCapability: capability },
-    });
+    if (ctx.orgId) {
+      await recordAuditEvent(db, {
+        orgId: ctx.orgId,
+        siteId,
+        actorId: ctx.userId,
+        action: `CAPABILITY_DENIED:${capability}`,
+        entityType,
+        entityId,
+        outcome: 'DENIED',
+        details: { role: ctx.role, requiredCapability: capability },
+      });
+    }
     throw new AppError(
       403,
       'FORBIDDEN_ACTION',
@@ -58,24 +75,26 @@ export function requireCapability(
   }
 }
 
-export function resolveScopedSiteIds(
-  db: DatabaseSync,
+export async function resolveScopedSiteIds(
+  db: DbClient,
   ctx: UserSessionContext,
   requestedSiteId?: string | null,
   entityType = 'site_scope',
   entityId?: string | null
-): string[] {
+): Promise<string[]> {
   if (ctx.grantedSiteIds.length === 0) {
-    recordAuditEvent(db, {
-      orgId: ctx.orgId,
-      siteId: requestedSiteId ?? null,
-      actorId: ctx.userId,
-      action: 'SITE_ACCESS_DENIED',
-      entityType,
-      entityId,
-      outcome: 'DENIED',
-      details: { reason: 'NO_SITE_GRANTS' },
-    });
+    if (ctx.orgId) {
+      await recordAuditEvent(db, {
+        orgId: ctx.orgId,
+        siteId: requestedSiteId ?? null,
+        actorId: ctx.userId,
+        action: 'SITE_ACCESS_DENIED',
+        entityType,
+        entityId,
+        outcome: 'DENIED',
+        details: { reason: 'NO_SITE_GRANTS' },
+      });
+    }
     throw new AppError(403, 'NO_SITE_GRANTS', 'User has no permitted site grants.');
   }
 
@@ -84,7 +103,7 @@ export function resolveScopedSiteIds(
   }
 
   if (!ctx.grantedSiteIds.includes(requestedSiteId)) {
-    recordAuditEvent(db, {
+    await recordAuditEvent(db, {
       orgId: ctx.orgId,
       siteId: requestedSiteId,
       actorId: ctx.userId,
@@ -94,29 +113,25 @@ export function resolveScopedSiteIds(
       outcome: 'DENIED',
       details: { requestedSiteId, grantedSiteIds: ctx.grantedSiteIds },
     });
-    throw new AppError(
-      403,
-      'SITE_ACCESS_DENIED',
-      'You do not have access to the requested site.'
-    );
+    throw new AppError(403, 'SITE_ACCESS_DENIED', 'You do not have access to the requested site.');
   }
 
   return [requestedSiteId];
 }
 
-export function assertRecordSiteAccess(
-  db: DatabaseSync,
+export async function assertRecordSiteAccess(
+  db: DbClient,
   ctx: UserSessionContext,
   recordOrgId: string,
   recordSiteId: string | null,
   entityType: string,
   entityId: string
-): void {
+): Promise<void> {
   if (recordOrgId !== ctx.orgId) {
     throw new AppError(404, 'NOT_FOUND', `${entityType} not found.`);
   }
   if (recordSiteId && !ctx.grantedSiteIds.includes(recordSiteId)) {
-    recordAuditEvent(db, {
+    await recordAuditEvent(db, {
       orgId: ctx.orgId,
       siteId: recordSiteId,
       actorId: ctx.userId,

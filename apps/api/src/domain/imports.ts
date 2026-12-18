@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import { withTransaction } from '../db/connection.js';
+import type { DbClient } from '../db/client.js';
 import { recordAuditEvent } from './audit.js';
 import { applyStockEvent } from './inventory.js';
 import { AppError, type UserSessionContext } from './types.js';
@@ -126,12 +125,17 @@ export function parseCsvText(csvText: string): { headers: string[]; rows: Array<
   return { headers, rows };
 }
 
-function validateRow(
-  db: DatabaseSync,
+async function validateRow(
+  db: DbClient,
   ctx: UserSessionContext,
   entityType: ImportEntityType,
   row: Record<string, string>
-): { status: 'ACCEPTED' | 'DUPLICATE' | 'REJECTED'; sourceKey: string | null; error?: string; normalized?: Record<string, unknown> } {
+): Promise<{
+  status: 'ACCEPTED' | 'DUPLICATE' | 'REJECTED';
+  sourceKey: string | null;
+  error?: string;
+  normalized?: Record<string, unknown>;
+}> {
   const required = CSV_TEMPLATES[entityType].requiredColumns;
   for (const col of required) {
     if (!row[col] || row[col].trim() === '') {
@@ -141,7 +145,7 @@ function validateRow(
 
   if (entityType === 'products') {
     const sku = row.sku.trim();
-    const existing = db.prepare('SELECT id FROM products WHERE org_id = ? AND sku = ?').get(ctx.orgId, sku);
+    const existing = await db.queryOne('SELECT id FROM products WHERE org_id = ? AND sku = ?', [ctx.orgId, sku]);
     const unitCost = row.unit_cost ? Number(row.unit_cost) : 0;
     if (!Number.isFinite(unitCost) || unitCost < 0) {
       return { status: 'REJECTED', sourceKey: sku, error: 'unit_cost must be a non-negative number.' };
@@ -149,7 +153,14 @@ function validateRow(
     return {
       status: existing ? 'DUPLICATE' : 'ACCEPTED',
       sourceKey: `product:${sku}`,
-      normalized: { sku, name: row.name, category: row.category, base_uom: row.base_uom, unit_cost: unitCost, currency: row.currency || ctx.defaultCurrency },
+      normalized: {
+        sku,
+        name: row.name,
+        category: row.category,
+        base_uom: row.base_uom,
+        unit_cost: unitCost,
+        currency: row.currency || ctx.defaultCurrency,
+      },
     };
   }
 
@@ -159,7 +170,10 @@ function validateRow(
     if (!validQual.includes(row.qualification_status)) {
       return { status: 'REJECTED', sourceKey: code, error: `Invalid qualification_status "${row.qualification_status}".` };
     }
-    const existing = db.prepare('SELECT id FROM suppliers WHERE org_id = ? AND supplier_code = ?').get(ctx.orgId, code);
+    const existing = await db.queryOne('SELECT id FROM suppliers WHERE org_id = ? AND supplier_code = ?', [
+      ctx.orgId,
+      code,
+    ]);
     return {
       status: existing ? 'DUPLICATE' : 'ACCEPTED',
       sourceKey: `supplier:${code}`,
@@ -174,10 +188,18 @@ function validateRow(
   }
 
   if (entityType === 'inventory_opening') {
-    const site = db.prepare('SELECT id FROM sites WHERE org_id = ? AND code = ?').get(ctx.orgId, row.site_code) as { id: string } | undefined;
+    const site = await db.queryOne<{ id: string }>('SELECT id FROM sites WHERE org_id = ? AND code = ?', [
+      ctx.orgId,
+      row.site_code,
+    ]);
     if (!site) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown site_code "${row.site_code}".` };
-    if (!ctx.grantedSiteIds.includes(site.id)) return { status: 'REJECTED', sourceKey: row.external_id, error: `No site permission for "${row.site_code}".` };
-    const prod = db.prepare('SELECT id FROM products WHERE org_id = ? AND sku = ?').get(ctx.orgId, row.sku) as { id: string } | undefined;
+    if (!ctx.grantedSiteIds.includes(site.id)) {
+      return { status: 'REJECTED', sourceKey: row.external_id, error: `No site permission for "${row.site_code}".` };
+    }
+    const prod = await db.queryOne<{ id: string }>('SELECT id FROM products WHERE org_id = ? AND sku = ?', [
+      ctx.orgId,
+      row.sku,
+    ]);
     if (!prod) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown SKU "${row.sku}".` };
     const usable = Number(row.usable_qty);
     const reserved = Number(row.reserved_qty);
@@ -189,21 +211,44 @@ function validateRow(
       return { status: 'REJECTED', sourceKey: row.external_id, error: 'reserved_qty cannot exceed usable_qty.' };
     }
     const sourceKey = `imp_open:${row.external_id}`;
-    const dup = db.prepare('SELECT id FROM stock_events WHERE org_id = ? AND source_key = ?').get(ctx.orgId, `${sourceKey}:usable`);
+    const dup = await db.queryOne('SELECT id FROM stock_events WHERE org_id = ? AND source_key = ?', [
+      ctx.orgId,
+      `${sourceKey}:usable`,
+    ]);
     return {
       status: dup ? 'DUPLICATE' : 'ACCEPTED',
       sourceKey,
-      normalized: { site_id: site.id, product_id: prod.id, usable_qty: usable, reserved_qty: reserved, quarantined_qty: quarantined, as_of: row.as_of },
+      normalized: {
+        site_id: site.id,
+        product_id: prod.id,
+        usable_qty: usable,
+        reserved_qty: reserved,
+        quarantined_qty: quarantined,
+        as_of: row.as_of,
+      },
     };
   }
 
   if (entityType === 'purchase_orders') {
-    const site = db.prepare('SELECT id FROM sites WHERE org_id = ? AND code = ?').get(ctx.orgId, row.site_code) as { id: string } | undefined;
+    const site = await db.queryOne<{ id: string }>('SELECT id FROM sites WHERE org_id = ? AND code = ?', [
+      ctx.orgId,
+      row.site_code,
+    ]);
     if (!site) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown site_code "${row.site_code}".` };
-    if (!ctx.grantedSiteIds.includes(site.id)) return { status: 'REJECTED', sourceKey: row.external_id, error: `No site permission for "${row.site_code}".` };
-    const sup = db.prepare('SELECT id FROM suppliers WHERE org_id = ? AND supplier_code = ?').get(ctx.orgId, row.supplier_code) as { id: string } | undefined;
-    if (!sup) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown supplier_code "${row.supplier_code}".` };
-    const prod = db.prepare('SELECT id FROM products WHERE org_id = ? AND sku = ?').get(ctx.orgId, row.sku) as { id: string } | undefined;
+    if (!ctx.grantedSiteIds.includes(site.id)) {
+      return { status: 'REJECTED', sourceKey: row.external_id, error: `No site permission for "${row.site_code}".` };
+    }
+    const sup = await db.queryOne<{ id: string }>('SELECT id FROM suppliers WHERE org_id = ? AND supplier_code = ?', [
+      ctx.orgId,
+      row.supplier_code,
+    ]);
+    if (!sup) {
+      return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown supplier_code "${row.supplier_code}".` };
+    }
+    const prod = await db.queryOne<{ id: string }>('SELECT id FROM products WHERE org_id = ? AND sku = ?', [
+      ctx.orgId,
+      row.sku,
+    ]);
     if (!prod) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown SKU "${row.sku}".` };
     const qty = Number(row.ordered_qty);
     const cost = Number(row.unit_cost);
@@ -214,9 +259,12 @@ function validateRow(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(row.due_date)) {
       return { status: 'REJECTED', sourceKey: row.external_id, error: 'due_date must be YYYY-MM-DD.' };
     }
-    const existingPo = db.prepare('SELECT id FROM purchase_orders WHERE org_id = ? AND po_number = ?').get(ctx.orgId, row.po_number) as { id: string } | undefined;
+    const existingPo = await db.queryOne<{ id: string }>('SELECT id FROM purchase_orders WHERE org_id = ? AND po_number = ?', [
+      ctx.orgId,
+      row.po_number,
+    ]);
     const dupLine = existingPo
-      ? db.prepare('SELECT id FROM purchase_order_lines WHERE po_id = ? AND line_no = ?').get(existingPo.id, lineNo)
+      ? await db.queryOne('SELECT id FROM purchase_order_lines WHERE po_id = ? AND line_no = ?', [existingPo.id, lineNo])
       : undefined;
     return {
       status: dupLine ? 'DUPLICATE' : 'ACCEPTED',
@@ -243,24 +291,34 @@ function validateRow(
     if (!Number.isFinite(accepted) || accepted < 0 || !Number.isFinite(quarantined) || quarantined < 0 || accepted + quarantined <= 0) {
       return { status: 'REJECTED', sourceKey: row.external_id, error: 'accepted_qty + quarantined_qty must be positive.' };
     }
-    const poLine = db
-      .prepare(
-        `SELECT pol.id, pol.po_id, pol.product_id, po.site_id,
-                (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS remaining_qty
-         FROM purchase_order_lines pol
-         JOIN purchase_orders po ON po.id = pol.po_id
-         WHERE po.org_id = ? AND (po.source_ref = ? OR po.po_number = ?)`
-      )
-      .get(ctx.orgId, row.po_external_id, row.po_external_id) as
-      | { id: string; po_id: string; product_id: string; site_id: string; remaining_qty: number }
-      | undefined;
+    const poLine = await db.queryOne<{
+      id: string;
+      po_id: string;
+      product_id: string;
+      site_id: string;
+      remaining_qty: number;
+    }>(
+      `SELECT pol.id, pol.po_id, pol.product_id, po.site_id,
+              (pol.ordered_qty - pol.received_accepted_qty - pol.received_quarantined_qty - pol.cancelled_qty) AS remaining_qty
+       FROM purchase_order_lines pol
+       JOIN purchase_orders po ON po.id = pol.po_id
+       WHERE po.org_id = ? AND (po.source_ref = ? OR po.po_number = ?)`,
+      [ctx.orgId, row.po_external_id, row.po_external_id]
+    );
     if (!poLine) {
       return { status: 'REJECTED', sourceKey: row.external_id, error: `PO reference "${row.po_external_id}" not found.` };
     }
     if (accepted + quarantined > poLine.remaining_qty) {
-      return { status: 'REJECTED', sourceKey: row.external_id, error: `Receipt quantity exceeds remaining PO open quantity (${poLine.remaining_qty}).` };
+      return {
+        status: 'REJECTED',
+        sourceKey: row.external_id,
+        error: `Receipt quantity exceeds remaining PO open quantity (${poLine.remaining_qty}).`,
+      };
     }
-    const dup = db.prepare('SELECT id FROM receipts WHERE org_id = ? AND receipt_ref = ?').get(ctx.orgId, row.external_id);
+    const dup = await db.queryOne('SELECT id FROM receipts WHERE org_id = ? AND receipt_ref = ?', [
+      ctx.orgId,
+      row.external_id,
+    ]);
     return {
       status: dup ? 'DUPLICATE' : 'ACCEPTED',
       sourceKey: `imp_rcpt:${row.external_id}`,
@@ -269,13 +327,17 @@ function validateRow(
   }
 
   if (entityType === 'shipments') {
-    const po = db
-      .prepare('SELECT id, site_id FROM purchase_orders WHERE org_id = ? AND (source_ref = ? OR po_number = ?)')
-      .get(ctx.orgId, row.po_external_id, row.po_external_id) as { id: string; site_id: string } | undefined;
+    const po = await db.queryOne<{ id: string; site_id: string }>(
+      'SELECT id, site_id FROM purchase_orders WHERE org_id = ? AND (source_ref = ? OR po_number = ?)',
+      [ctx.orgId, row.po_external_id, row.po_external_id]
+    );
     if (!po) {
       return { status: 'REJECTED', sourceKey: row.external_id, error: `PO reference "${row.po_external_id}" not found.` };
     }
-    const dup = db.prepare('SELECT id FROM shipments WHERE org_id = ? AND tracking_ref = ?').get(ctx.orgId, row.tracking_ref);
+    const dup = await db.queryOne('SELECT id FROM shipments WHERE org_id = ? AND tracking_ref = ?', [
+      ctx.orgId,
+      row.tracking_ref,
+    ]);
     return {
       status: dup ? 'DUPLICATE' : 'ACCEPTED',
       sourceKey: `imp_shp:${row.external_id}`,
@@ -284,15 +346,24 @@ function validateRow(
   }
 
   // demand_history
-  const site = db.prepare('SELECT id FROM sites WHERE org_id = ? AND code = ?').get(ctx.orgId, row.site_code) as { id: string } | undefined;
+  const site = await db.queryOne<{ id: string }>('SELECT id FROM sites WHERE org_id = ? AND code = ?', [
+    ctx.orgId,
+    row.site_code,
+  ]);
   if (!site) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown site_code "${row.site_code}".` };
-  const prod = db.prepare('SELECT id FROM products WHERE org_id = ? AND sku = ?').get(ctx.orgId, row.sku) as { id: string } | undefined;
+  const prod = await db.queryOne<{ id: string }>('SELECT id FROM products WHERE org_id = ? AND sku = ?', [
+    ctx.orgId,
+    row.sku,
+  ]);
   if (!prod) return { status: 'REJECTED', sourceKey: row.external_id, error: `Unknown SKU "${row.sku}".` };
   const qty = Number(row.quantity);
   if (!Number.isFinite(qty) || qty < 0) {
     return { status: 'REJECTED', sourceKey: row.external_id, error: 'quantity must be non-negative.' };
   }
-  const dup = db.prepare('SELECT id FROM demand_observations WHERE org_id = ? AND source_key = ?').get(ctx.orgId, `imp_dem:${row.external_id}`);
+  const dup = await db.queryOne('SELECT id FROM demand_observations WHERE org_id = ? AND source_key = ?', [
+    ctx.orgId,
+    `imp_dem:${row.external_id}`,
+  ]);
   return {
     status: dup ? 'DUPLICATE' : 'ACCEPTED',
     sourceKey: `imp_dem:${row.external_id}`,
@@ -300,8 +371,8 @@ function validateRow(
   };
 }
 
-export function createImportPreview(
-  db: DatabaseSync,
+export async function createImportPreview(
+  db: DbClient,
   ctx: UserSessionContext,
   input: {
     entityType: ImportEntityType;
@@ -317,8 +388,8 @@ export function createImportPreview(
   const { headers, rows } = parseCsvText(input.csvText);
   const checksum = crypto.createHash('sha256').update(input.csvText).digest('hex');
 
-  return withTransaction(db, () => {
-    const batchId = crypto.randomUUID();
+  const batchId = await db.transaction(async (tx) => {
+    const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
     let acceptedCount = 0;
@@ -327,8 +398,10 @@ export function createImportPreview(
     let totalUnits = 0;
     const valueByCurrency: Record<string, number> = {};
 
-    const evaluated = rows.map((row, idx) => {
-      const res = validateRow(db, ctx, input.entityType, row);
+    const evaluated = [];
+    for (let idx = 0; idx < rows.length; idx++) {
+      const row = rows[idx];
+      const res = await validateRow(tx, ctx, input.entityType, row);
       if (res.status === 'ACCEPTED') {
         acceptedCount++;
         const qty = Number(row.ordered_qty ?? row.usable_qty ?? row.accepted_qty ?? row.quantity ?? 0);
@@ -343,8 +416,8 @@ export function createImportPreview(
       } else {
         rejectedCount++;
       }
-      return { rowNumber: idx + 1, raw: row, ...res };
-    });
+      evaluated.push({ rowNumber: idx + 1, raw: row, ...res });
+    }
 
     const reconciliation = {
       headers,
@@ -356,80 +429,82 @@ export function createImportPreview(
       valueByCurrency,
     };
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO import_batches (
         id, org_id, entity_type, filename, source, schema_version, checksum, status, revision,
         total_rows, accepted_rows, duplicate_rows, rejected_rows, committed_rows, predecessor_batch_id,
         reconciliation_json, uploaded_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'v1', ?, 'PREVIEWED', 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
-    ).run(
-      batchId,
-      ctx.orgId,
-      input.entityType,
-      input.filename,
-      input.source,
-      checksum,
-      rows.length,
-      acceptedCount,
-      duplicateCount,
-      rejectedCount,
-      input.predecessorBatchId ?? null,
-      JSON.stringify(reconciliation),
-      ctx.userId,
-      now,
-      now
-    );
-
-    const insertRowStmt = db.prepare(
-      `INSERT INTO import_rows (id, batch_id, row_number, raw_json, normalized_json, status, error_message, source_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, 'v1', ?, 'PREVIEWED', 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        ctx.orgId,
+        input.entityType,
+        input.filename,
+        input.source,
+        checksum,
+        rows.length,
+        acceptedCount,
+        duplicateCount,
+        rejectedCount,
+        input.predecessorBatchId ?? null,
+        JSON.stringify(reconciliation),
+        ctx.userId,
+        now,
+        now,
+      ]
     );
 
     for (const r of evaluated) {
-      insertRowStmt.run(
-        crypto.randomUUID(),
-        batchId,
-        r.rowNumber,
-        JSON.stringify(r.raw),
-        r.normalized ? JSON.stringify(r.normalized) : null,
-        r.status,
-        r.error ?? null,
-        r.sourceKey
+      await tx.execute(
+        `INSERT INTO import_rows (id, batch_id, row_number, raw_json, normalized_json, status, error_message, source_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          id,
+          r.rowNumber,
+          JSON.stringify(r.raw),
+          r.normalized ? JSON.stringify(r.normalized) : null,
+          r.status,
+          r.error ?? null,
+          r.sourceKey,
+        ]
       );
     }
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       action: 'IMPORT_BATCH_PREVIEWED',
       entityType: 'import_batch',
-      entityId: batchId,
+      entityId: id,
       outcome: 'SUCCESS',
       details: { entityType: input.entityType, totalRows: rows.length, acceptedCount, duplicateCount, rejectedCount },
     });
 
-    return getImportBatchDetail(db, ctx, batchId);
+    return id;
   });
+
+  return getImportBatchDetail(db, ctx, batchId);
 }
 
-export function getImportBatchDetail(
-  db: DatabaseSync,
+export async function getImportBatchDetail(
+  db: DbClient,
   ctx: UserSessionContext,
   batchId: string
 ) {
-  const batch = db
-    .prepare(
-      `SELECT ib.*, u.display_name AS uploaded_by_name
-       FROM import_batches ib
-       LEFT JOIN users u ON u.id = ib.uploaded_by
-       WHERE ib.id = ? AND ib.org_id = ?`
-    )
-    .get(batchId, ctx.orgId) as Record<string, unknown> | undefined;
+  const batch = await db.queryOne<Record<string, unknown>>(
+    `SELECT ib.*, u.display_name AS uploaded_by_name
+     FROM import_batches ib
+     LEFT JOIN users u ON u.id = ib.uploaded_by
+     WHERE ib.id = ? AND ib.org_id = ?`,
+    [batchId, ctx.orgId]
+  );
   if (!batch) throw new AppError(404, 'NOT_FOUND', 'Import batch not found.');
 
-  const rows = db
-    .prepare('SELECT * FROM import_rows WHERE batch_id = ? ORDER BY row_number ASC')
-    .all(batchId) as Array<Record<string, unknown>>;
+  const rows = await db.queryAll<Record<string, unknown>>(
+    'SELECT * FROM import_rows WHERE batch_id = ? ORDER BY row_number ASC',
+    [batchId]
+  );
 
   return {
     batch: {
@@ -444,17 +519,16 @@ export function getImportBatchDetail(
   };
 }
 
-export function listImportBatches(db: DatabaseSync, ctx: UserSessionContext) {
-  const batches = db
-    .prepare(
-      `SELECT ib.*, u.display_name AS uploaded_by_name
-       FROM import_batches ib
-       LEFT JOIN users u ON u.id = ib.uploaded_by
-       WHERE ib.org_id = ?
-       ORDER BY ib.created_at DESC
-       LIMIT 50`
-    )
-    .all(ctx.orgId) as Array<Record<string, unknown>>;
+export async function listImportBatches(db: DbClient, ctx: UserSessionContext) {
+  const batches = await db.queryAll<Record<string, unknown>>(
+    `SELECT ib.*, u.display_name AS uploaded_by_name
+     FROM import_batches ib
+     LEFT JOIN users u ON u.id = ib.uploaded_by
+     WHERE ib.org_id = ?
+     ORDER BY ib.created_at DESC
+     LIMIT 50`,
+    [ctx.orgId]
+  );
   return {
     items: batches.map((b) => ({
       ...b,
@@ -463,37 +537,36 @@ export function listImportBatches(db: DatabaseSync, ctx: UserSessionContext) {
   };
 }
 
-export function commitImportBatch(
-  db: DatabaseSync,
+export async function commitImportBatch(
+  db: DbClient,
   ctx: UserSessionContext,
   batchId: string,
   expectedRevision: number
 ) {
-  return withTransaction(db, () => {
-    const batch = db
-      .prepare('SELECT * FROM import_batches WHERE id = ? AND org_id = ?')
-      .get(batchId, ctx.orgId) as
-      | {
-          id: string;
-          entity_type: ImportEntityType;
-          status: string;
-          revision: number;
-          accepted_rows: number;
-          rejected_rows: number;
-        }
-      | undefined;
+  let alreadyCommitted = false;
+  await db.transaction(async (tx) => {
+    const batch = await tx.queryOne<{
+      id: string;
+      entity_type: ImportEntityType;
+      status: string;
+      revision: number;
+      accepted_rows: number;
+      rejected_rows: number;
+    }>('SELECT * FROM import_batches WHERE id = ? AND org_id = ?', [batchId, ctx.orgId]);
 
     if (!batch) throw new AppError(404, 'NOT_FOUND', 'Import batch not found.');
     if (batch.revision !== expectedRevision) {
       throw new AppError(409, 'STALE_REVISION', 'Batch revision changed. Reload batch before committing.');
     }
     if (batch.status === 'COMMITTED') {
-      return getImportBatchDetail(db, ctx, batchId);
+      alreadyCommitted = true;
+      return;
     }
 
-    const rows = db
-      .prepare("SELECT * FROM import_rows WHERE batch_id = ? AND status = 'ACCEPTED' ORDER BY row_number ASC")
-      .all(batchId) as Array<{ id: string; normalized_json: string; source_key: string }>;
+    const rows = await tx.queryAll<{ id: string; normalized_json: string; source_key: string }>(
+      "SELECT * FROM import_rows WHERE batch_id = ? AND status = 'ACCEPTED' ORDER BY row_number ASC",
+      [batchId]
+    );
 
     const now = new Date().toISOString();
     let committed = 0;
@@ -501,35 +574,39 @@ export function commitImportBatch(
     for (const r of rows) {
       const data = JSON.parse(r.normalized_json) as Record<string, unknown>;
       if (batch.entity_type === 'products') {
-        db.prepare(
-          `INSERT OR IGNORE INTO products (id, org_id, sku, name, category, base_uom, unit_cost, currency, safety_stock_default, active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 10, 1, ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          ctx.orgId,
-          data.sku as string,
-          data.name as string,
-          data.category as string,
-          data.base_uom as string,
-          Number(data.unit_cost ?? 0),
-          (data.currency as string) || ctx.defaultCurrency,
-          now,
-          now
+        await tx.execute(
+          `INSERT INTO products (id, org_id, sku, name, category, base_uom, unit_cost, currency, safety_stock_default, active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 10, 1, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            crypto.randomUUID(),
+            ctx.orgId,
+            data.sku as string,
+            data.name as string,
+            data.category as string,
+            data.base_uom as string,
+            Number(data.unit_cost ?? 0),
+            (data.currency as string) || ctx.defaultCurrency,
+            now,
+            now,
+          ]
         );
       } else if (batch.entity_type === 'suppliers') {
-        db.prepare(
-          `INSERT OR IGNORE INTO suppliers (id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week, active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          ctx.orgId,
-          data.supplier_code as string,
-          data.name as string,
-          data.qualification_status as string,
-          Number(data.lead_time_days ?? 7),
-          Number(data.capacity_per_week ?? 200),
-          now,
-          now
+        await tx.execute(
+          `INSERT INTO suppliers (id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week, active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            crypto.randomUUID(),
+            ctx.orgId,
+            data.supplier_code as string,
+            data.name as string,
+            data.qualification_status as string,
+            Number(data.lead_time_days ?? 7),
+            Number(data.capacity_per_week ?? 200),
+            now,
+            now,
+          ]
         );
       } else if (batch.entity_type === 'inventory_opening') {
         const usable = Number(data.usable_qty);
@@ -537,7 +614,7 @@ export function commitImportBatch(
         const quarantined = Number(data.quarantined_qty);
         const asOf = data.as_of as string;
         if (usable > 0) {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: data.product_id as string,
@@ -550,7 +627,7 @@ export function commitImportBatch(
           });
         }
         if (reserved > 0) {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: data.product_id as string,
@@ -563,7 +640,7 @@ export function commitImportBatch(
           });
         }
         if (quarantined > 0) {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: data.product_id as string,
@@ -576,49 +653,52 @@ export function commitImportBatch(
           });
         }
       } else if (batch.entity_type === 'purchase_orders') {
-        let po = db
-          .prepare('SELECT id FROM purchase_orders WHERE org_id = ? AND po_number = ?')
-          .get(ctx.orgId, data.po_number as string) as { id: string } | undefined;
+        let po = await tx.queryOne<{ id: string }>('SELECT id FROM purchase_orders WHERE org_id = ? AND po_number = ?', [
+          ctx.orgId,
+          data.po_number as string,
+        ]);
         if (!po) {
           const poId = crypto.randomUUID();
-          db.prepare(
+          await tx.execute(
             `INSERT INTO purchase_orders (id, org_id, site_id, supplier_id, po_number, status, ordered_at, currency, source_ref, revision, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-          ).run(
-            poId,
-            ctx.orgId,
-            data.site_id as string,
-            data.supplier_id as string,
-            data.po_number as string,
-            data.status as string,
-            now,
-            data.currency as string,
-            data.external_id as string,
-            ctx.userId,
-            now,
-            now
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+            [
+              poId,
+              ctx.orgId,
+              data.site_id as string,
+              data.supplier_id as string,
+              data.po_number as string,
+              data.status as string,
+              now,
+              data.currency as string,
+              data.external_id as string,
+              ctx.userId,
+              now,
+              now,
+            ]
           );
           po = { id: poId };
         }
-        db.prepare(
+        await tx.execute(
           `INSERT INTO purchase_order_lines (id, org_id, po_id, line_no, product_id, ordered_qty, received_accepted_qty, received_quarantined_qty, cancelled_qty, unit_cost, due_date, original_due_date, promised_date, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          ctx.orgId,
-          po.id,
-          Number(data.line_no),
-          data.product_id as string,
-          Number(data.ordered_qty),
-          Number(data.unit_cost),
-          data.due_date as string,
-          data.due_date as string,
-          data.due_date as string,
-          now,
-          now
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)`,
+          [
+            crypto.randomUUID(),
+            ctx.orgId,
+            po.id,
+            Number(data.line_no),
+            data.product_id as string,
+            Number(data.ordered_qty),
+            Number(data.unit_cost),
+            data.due_date as string,
+            data.due_date as string,
+            data.due_date as string,
+            now,
+            now,
+          ]
         );
         if ((data.status as string) !== 'Draft') {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: data.product_id as string,
@@ -634,43 +714,45 @@ export function commitImportBatch(
         const accepted = Number(data.accepted_qty);
         const quarantined = Number(data.quarantined_qty);
         const totalReceiving = accepted + quarantined;
-        const poLine = db
-          .prepare('SELECT id, po_id, product_id, ordered_qty, received_accepted_qty, received_quarantined_qty, cancelled_qty FROM purchase_order_lines WHERE id = ?')
-          .get(data.id as string) as
-          | {
-              id: string;
-              po_id: string;
-              product_id: string;
-              ordered_qty: number;
-              received_accepted_qty: number;
-              received_quarantined_qty: number;
-              cancelled_qty: number;
-            }
-          | undefined;
+        const poLine = await tx.queryOne<{
+          id: string;
+          po_id: string;
+          product_id: string;
+          ordered_qty: number;
+          received_accepted_qty: number;
+          received_quarantined_qty: number;
+          cancelled_qty: number;
+        }>(
+          'SELECT id, po_id, product_id, ordered_qty, received_accepted_qty, received_quarantined_qty, cancelled_qty FROM purchase_order_lines WHERE id = ?',
+          [data.id as string]
+        );
         if (!poLine) throw new AppError(404, 'NOT_FOUND', 'PO line not found during receipt import commit.');
         const remaining = poLine.ordered_qty - poLine.received_accepted_qty - poLine.received_quarantined_qty - poLine.cancelled_qty;
         if (totalReceiving > remaining) {
           throw new AppError(422, 'OVER_RECEIPT_FORBIDDEN', `Imported receipt exceeds remaining open quantity (${remaining}).`);
         }
         const rcptId = crypto.randomUUID();
-        db.prepare(
+        await tx.execute(
           `INSERT INTO receipts (id, org_id, site_id, po_id, receipt_ref, received_at, posted_by, status, notes, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'POSTED', 'CSV import receipt', ?)`
-        ).run(rcptId, ctx.orgId, data.site_id as string, poLine.po_id, data.receipt_ref as string, data.received_at as string, ctx.userId, now);
-        db.prepare(
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'POSTED', 'CSV import receipt', ?)`,
+          [rcptId, ctx.orgId, data.site_id as string, poLine.po_id, data.receipt_ref as string, data.received_at as string, ctx.userId, now]
+        );
+        await tx.execute(
           `INSERT INTO receipt_lines (id, org_id, receipt_id, po_line_id, product_id, accepted_qty, quarantined_qty, expected_qty, event_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(crypto.randomUUID(), ctx.orgId, rcptId, poLine.id, poLine.product_id, accepted, quarantined, remaining, r.source_key, now);
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [crypto.randomUUID(), ctx.orgId, rcptId, poLine.id, poLine.product_id, accepted, quarantined, remaining, r.source_key, now]
+        );
         const newRem = remaining - totalReceiving;
-        db.prepare(
+        await tx.execute(
           `UPDATE purchase_order_lines
            SET received_accepted_qty = received_accepted_qty + ?,
                received_quarantined_qty = received_quarantined_qty + ?,
                completed_at = CASE WHEN ? = 0 THEN ? ELSE completed_at END,
                updated_at = ?
-           WHERE id = ?`
-        ).run(accepted, quarantined, newRem, data.received_at as string, now, poLine.id);
-        applyStockEvent(db, {
+           WHERE id = ?`,
+          [accepted, quarantined, newRem, data.received_at as string, now, poLine.id]
+        );
+        await applyStockEvent(tx, {
           orgId: ctx.orgId,
           siteId: data.site_id as string,
           productId: poLine.product_id,
@@ -682,7 +764,7 @@ export function commitImportBatch(
           actorId: ctx.userId,
         });
         if (accepted > 0) {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: poLine.product_id,
@@ -695,7 +777,7 @@ export function commitImportBatch(
           });
         }
         if (quarantined > 0) {
-          applyStockEvent(db, {
+          await applyStockEvent(tx, {
             orgId: ctx.orgId,
             siteId: data.site_id as string,
             productId: poLine.product_id,
@@ -707,66 +789,76 @@ export function commitImportBatch(
             actorId: ctx.userId,
           });
         }
-        const remLines = db
-          .prepare('SELECT (ordered_qty - received_accepted_qty - received_quarantined_qty - cancelled_qty) AS rem FROM purchase_order_lines WHERE po_id = ?')
-          .all(poLine.po_id) as Array<{ rem: number }>;
-        const nextPoStatus = remLines.every((l) => l.rem <= 0) ? 'Received' : 'Partially Received';
-        db.prepare('UPDATE purchase_orders SET status = ?, revision = revision + 1, updated_at = ? WHERE id = ?').run(
+        const remLines = await tx.queryAll<{ rem: number }>(
+          'SELECT (ordered_qty - received_accepted_qty - received_quarantined_qty - cancelled_qty) AS rem FROM purchase_order_lines WHERE po_id = ?',
+          [poLine.po_id]
+        );
+        const nextPoStatus = remLines.every((l) => Number(l.rem) <= 0) ? 'Received' : 'Partially Received';
+        await tx.execute('UPDATE purchase_orders SET status = ?, revision = revision + 1, updated_at = ? WHERE id = ?', [
           nextPoStatus,
           now,
-          poLine.po_id
-        );
+          poLine.po_id,
+        ]);
       } else if (batch.entity_type === 'shipments') {
         const shpId = crypto.randomUUID();
         const validStatus = ['Planned', 'Dispatched', 'In Transit', 'Delivered', 'Cancelled'].includes(String(data.status))
           ? String(data.status)
           : 'In Transit';
-        db.prepare(
-          `INSERT OR IGNORE INTO shipments (id, org_id, site_id, po_id, carrier, tracking_ref, eta, status, last_milestone_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          shpId,
-          ctx.orgId,
-          data.site_id as string,
-          data.po_id as string,
-          data.carrier as string,
-          data.tracking_ref as string,
-          data.eta as string,
-          validStatus,
-          now,
-          now,
-          now
+        await tx.execute(
+          `INSERT INTO shipments (id, org_id, site_id, po_id, carrier, tracking_ref, eta, status, last_milestone_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            shpId,
+            ctx.orgId,
+            data.site_id as string,
+            data.po_id as string,
+            data.carrier as string,
+            data.tracking_ref as string,
+            data.eta as string,
+            validStatus,
+            now,
+            now,
+            now,
+          ]
         );
-        db.prepare(
+        await tx.execute(
           `INSERT INTO shipment_events (id, org_id, shipment_id, event_type, event_time, ingested_at, source_key, location, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'CSV Import', 'Imported carrier milestone')`
-        ).run(crypto.randomUUID(), ctx.orgId, shpId, validStatus, now, now, `${r.source_key}:ev`);
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'CSV Import', 'Imported carrier milestone')
+           ON CONFLICT DO NOTHING`,
+          [crypto.randomUUID(), ctx.orgId, shpId, validStatus, now, now, `${r.source_key}:ev`]
+        );
       } else if (batch.entity_type === 'demand_history') {
-        db.prepare(
-          `INSERT OR IGNORE INTO demand_observations (id, org_id, site_id, product_id, period_start, quantity, committed_flag, stockout_flag, source_key, as_of)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          ctx.orgId,
-          data.site_id as string,
-          data.product_id as string,
-          data.period_start as string,
-          Number(data.quantity),
-          r.source_key,
-          now
+        await tx.execute(
+          `INSERT INTO demand_observations (id, org_id, site_id, product_id, period_start, quantity, committed_flag, stockout_flag, source_key, as_of)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            crypto.randomUUID(),
+            ctx.orgId,
+            data.site_id as string,
+            data.product_id as string,
+            data.period_start as string,
+            Number(data.quantity),
+            r.source_key,
+            now,
+          ]
         );
       }
 
-      db.prepare("UPDATE import_rows SET status = 'COMMITTED' WHERE id = ?").run(r.id);
+      await tx.execute("UPDATE import_rows SET status = 'COMMITTED' WHERE id = ?", [r.id]);
       committed++;
     }
 
     const nextStatus = batch.rejected_rows > 0 ? 'PARTIAL_COMMIT' : 'COMMITTED';
-    db.prepare(
-      'UPDATE import_batches SET status = ?, committed_rows = ?, revision = revision + 1, updated_at = ? WHERE id = ?'
-    ).run(nextStatus, committed, now, batchId);
+    await tx.execute('UPDATE import_batches SET status = ?, committed_rows = ?, revision = revision + 1, updated_at = ? WHERE id = ?', [
+      nextStatus,
+      committed,
+      now,
+      batchId,
+    ]);
 
-    recordAuditEvent(db, {
+    await recordAuditEvent(tx, {
       orgId: ctx.orgId,
       actorId: ctx.userId,
       action: 'IMPORT_BATCH_COMMITTED',
@@ -775,7 +867,10 @@ export function commitImportBatch(
       outcome: 'SUCCESS',
       details: { committedRows: committed, status: nextStatus },
     });
-
-    return getImportBatchDetail(db, ctx, batchId);
   });
+
+  if (alreadyCommitted) {
+    return getImportBatchDetail(db, ctx, batchId);
+  }
+  return getImportBatchDetail(db, ctx, batchId);
 }

@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
 import { buildApp } from '../app.js';
-import { openDatabase, runMigrations, setDbForTesting } from '../db/connection.js';
+import { createSqliteClient, type DbClient } from '../db/client.js';
+import { runMigrations, setDbForTesting } from '../db/connection.js';
 import { seedDatabase } from '../db/seed.js';
+import { setEmailTransportForTesting } from '../services/email.js';
 
 interface SessionInfo {
   cookie: string;
@@ -25,77 +26,73 @@ async function signIn(app: FastifyInstance, email: string, password: string, mfa
 }
 
 describe('Complete Website Audit Workflows — Auth, Search, CRUD, Role Isolation & Sync', () => {
-  let db: DatabaseSync;
+  let db: DbClient;
   let app: FastifyInstance;
+  let otps: Array<{ to: string; otp: string }>;
 
-  beforeEach(() => {
-    db = openDatabase(':memory:');
+  beforeEach(async () => {
+    db = createSqliteClient(':memory:');
     setDbForTesting(db);
-    runMigrations(db);
-    seedDatabase(db);
-    app = buildApp(db);
+    await runMigrations(db);
+    await seedDatabase(db);
+    app = await buildApp(db);
+    otps = [];
+    setEmailTransportForTesting(async ({ to, otpForTestOnly }) => {
+      otps.push({ to, otp: otpForTestOnly });
+      return { delivered: true, status: 'DELIVERED', providerMessageId: `audit-msg-${otps.length}` };
+    });
   });
 
-  it('Registration stores full profile, isolates from demo accounts, persists profile edits, MFA & password changes', async () => {
-    const roles = ['contractor', 'supplier', 'logistics_manager', 'analyst'] as const;
+  afterEach(async () => {
+    setEmailTransportForTesting(null);
+    await db.close();
+  });
 
-    for (const role of roles) {
-      const email = `real.${role}@enterprise-test.example`;
-      const reg = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/register',
-        payload: {
-          email,
-          displayName: `Test ${role} User`,
-          password: 'StrongPass!2026',
-          role,
+  it('Passwordless onboarding stores full profile, isolates from demo accounts, persists profile edits & MFA', async () => {
+    const email = 'real.contractor@enterprise-test.example';
+    await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { email } });
+    const otp1 = otps[otps.length - 1].otp;
+    const otpVerify = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/verify', payload: { email, otp: otp1 } });
+    expect(otpVerify.statusCode).toBe(200);
+    const cookie1 = String(otpVerify.headers['set-cookie']).split(';')[0];
+    const csrf1 = otpVerify.json().user.csrfToken as string;
+
+    const obSubmit = await app.inject({
+      method: 'POST',
+      url: '/api/v1/onboarding/submit',
+      headers: { cookie: cookie1, 'x-csrf-token': csrf1 },
+      payload: {
+        personalInfo: {
+          fullName: 'Test Contractor User',
           phone: '+91-9876543210',
+          jobTitle: 'Director',
           department: 'Supply Operations',
-          companyName: `Acme ${role} Pvt Ltd`,
-          address: '101 Industrial Park',
+        },
+        orgAction: 'CREATE',
+        companyProfile: {
+          companyName: 'Acme Contractor Pvt Ltd',
+          orgType: 'CONTRACTOR',
+          registeredAddress: '101 Industrial Park',
           city: 'Ahmedabad',
           state: 'Gujarat',
           pinCode: '380015',
         },
-      });
-      expect(reg.statusCode).toBe(201);
-      const regJson = reg.json();
-      expect(regJson.status).toBe('ACTIVE');
-      expect(regJson.companyName).toBe(`Acme ${role} Pvt Ltd`);
+        industry: 'Engineering and EPC',
+        interests: ['Procurement Management', 'Inventory Management'],
+        workspaceMode: 'CLEAN',
+      },
+    });
+    expect(obSubmit.statusCode).toBe(200);
+    const sessionUser = obSubmit.json().user;
+    const obCookie = String(obSubmit.headers['set-cookie']).split(';')[0];
+    const obCsrf = sessionUser.csrfToken as string;
 
-      // Verify duplicate email rejected
-      const dup = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/register',
-        payload: {
-          email,
-          displayName: 'Duplicate User',
-          password: 'StrongPass!2026',
-          role,
-        },
-      });
-      expect(dup.statusCode).toBe(409);
-
-      // Verify email token works
-      const verify = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/verify-email',
-        payload: { token: regJson.verificationToken },
-      });
-      expect(verify.statusCode).toBe(200);
-
-      // Sign in & verify exact registered profile returned
-      const session = await signIn(app, email, 'StrongPass!2026');
-      expect(session.user.displayName).toBe(`Test ${role} User`);
-      expect(session.user.phone).toBe('+91-9876543210');
-      expect(session.user.companyName).toBe(`Acme ${role} Pvt Ltd`);
-      expect(session.user.address).toBe('101 Industrial Park');
-      expect(session.user.city).toBe('Ahmedabad');
-      expect(session.user.state).toBe('Gujarat');
-      expect(session.user.pinCode).toBe('380015');
-      expect(session.user.emailVerified).toBe(true);
-      expect(session.user.isDemo).toBe(false);
-    }
+    expect(sessionUser.displayName).toBe('Test Contractor User');
+    expect(sessionUser.phone).toBe('+91-9876543210');
+    expect(sessionUser.companyName).toBe('Acme Contractor Pvt Ltd');
+    expect(sessionUser.city).toBe('Ahmedabad');
+    expect(sessionUser.emailVerified).toBe(true);
+    expect(sessionUser.isDemo).toBe(false);
 
     // Newly registered real users must NEVER leak into demo-accounts list
     const demoRes = await app.inject({ method: 'GET', url: '/api/v1/auth/demo-accounts' });
@@ -104,11 +101,10 @@ describe('Complete Website Audit Workflows — Auth, Search, CRUD, Role Isolatio
     expect(demoEmails.some((e) => e.endsWith('@enterprise-test.example'))).toBe(false);
 
     // Profile update + MFA + logout + re-login persistence
-    const s = await signIn(app, 'real.contractor@enterprise-test.example', 'StrongPass!2026');
     const patchRes = await app.inject({
       method: 'PATCH',
       url: '/api/v1/auth/profile',
-      headers: { cookie: s.cookie, 'x-csrf-token': s.csrfToken },
+      headers: { cookie: obCookie, 'x-csrf-token': obCsrf },
       payload: {
         displayName: 'Updated Contractor Name',
         companyName: 'Updated Infra Corp',
@@ -120,29 +116,23 @@ describe('Complete Website Audit Workflows — Auth, Search, CRUD, Role Isolatio
     expect(patchRes.json().user.displayName).toBe('Updated Contractor Name');
     expect(patchRes.json().user.city).toBe('Surat');
 
-    // Change password
-    const chgPw = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/change-password',
-      headers: { cookie: s.cookie, 'x-csrf-token': s.csrfToken },
-      payload: { currentPassword: 'StrongPass!2026', newPassword: 'RotatedPass!2026' },
-    });
-    expect(chgPw.statusCode).toBe(200);
+    // Re-login via OTP triggers second-factor MFA challenge
+    await db.execute('UPDATE email_otps SET resend_available_at = ? WHERE email = ?', ['2020-01-01T00:00:00Z', email]);
+    await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { email } });
+    const otp2 = otps[otps.length - 1].otp;
+    const mfaChallenge = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/verify', payload: { email, otp: otp2 } });
+    expect(mfaChallenge.statusCode).toBe(200);
+    expect(mfaChallenge.json().mfaRequired).toBe(true);
 
-    // Login without MFA fails 401 MFA_REQUIRED
-    const noMfa = await app.inject({
+    const mfaRes = await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/login',
-      payload: { email: 'real.contractor@enterprise-test.example', password: 'RotatedPass!2026' },
+      url: '/api/v1/auth/mfa/verify',
+      payload: { challengeToken: mfaChallenge.json().challengeToken, mfaCode: '123456' },
     });
-    expect(noMfa.statusCode).toBe(401);
-    expect(noMfa.json().code).toBe('MFA_REQUIRED');
-
-    // Login with MFA succeeds and retains updated profile
-    const s2 = await signIn(app, 'real.contractor@enterprise-test.example', 'RotatedPass!2026', '123456');
-    expect(s2.user.displayName).toBe('Updated Contractor Name');
-    expect(s2.user.companyName).toBe('Updated Infra Corp');
-    expect(s2.user.city).toBe('Surat');
+    expect(mfaRes.statusCode).toBe(200);
+    expect(mfaRes.json().user.displayName).toBe('Updated Contractor Name');
+    expect(mfaRes.json().user.companyName).toBe('Updated Infra Corp');
+    expect(mfaRes.json().user.city).toBe('Surat');
   });
 
   it('Global search returns authorized partial matches and blocks out-of-scope site records', async () => {

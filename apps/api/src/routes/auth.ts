@@ -1,68 +1,275 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
-import { authenticateRequest, requireCapability, requireCsrf } from '../auth/rbac.js';
+import { requestEmailOtp, verifyEmailOtp } from '../auth/otp.js';
 import {
-  createSessionToken,
+  authenticateRequest,
+  authenticateSessionOnly,
+  requireCapability,
+  requireCsrf,
+} from '../auth/rbac.js';
+import {
+  createDbSession,
   hashPassword,
   loadSessionContext,
+  revokeAllUserSessions,
+  revokeSession,
   SESSION_COOKIE_NAME,
   verifyPassword,
 } from '../auth/session.js';
 import { config } from '../config.js';
-import { withTransaction } from '../db/connection.js';
+import type { DbClient } from '../db/client.js';
 import { recordAuditEvent } from '../domain/audit.js';
 import { AppError } from '../domain/types.js';
 
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[+0-9\-\s()]{7,20}$/;
 
-function checkLoginRateLimit(key: string): void {
-  const now = Date.now();
-  const entry = loginAttempts.get(key);
-  if (entry && entry.resetAt > now) {
-    if (entry.count >= 25) {
-      throw new AppError(429, 'RATE_LIMITED', 'Too many login attempts. Please wait a minute and retry.');
-    }
-    entry.count += 1;
-  } else {
-    loginAttempts.set(key, { count: 1, resetAt: now + 60_000 });
-  }
+function setSessionCookie(reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown }, token: string) {
+  reply.setCookie(SESSION_COOKIE_NAME, token, {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    maxAge: 60 * 60 * 12,
+  });
 }
 
-export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
+export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
   app.get('/api/v1/auth/demo-accounts', async () => {
     if (!config.enableDemoLogin) {
       return { enabled: false, accounts: [] };
     }
-    const rows = db
-      .prepare(
-        `SELECT u.email, u.display_name, m.role, m.can_approve, m.approval_limit_inr,
-                GROUP_CONCAT(s.code, ', ') AS site_codes
-         FROM users u
-         JOIN memberships m ON m.user_id = u.id
-         LEFT JOIN site_grants sg ON sg.membership_id = m.id
-         LEFT JOIN sites s ON s.id = sg.site_id
-         WHERE u.active = 1 AND m.status = 'ACTIVE' AND u.is_demo = 1
-         GROUP BY u.id
-         ORDER BY
-           CASE m.role
-             WHEN 'super_admin' THEN 1
-             WHEN 'government' THEN 2
-             WHEN 'contractor' THEN 3
-             WHEN 'supplier' THEN 4
-             WHEN 'logistics_manager' THEN 5
-             WHEN 'analyst' THEN 6
-             ELSE 10
-           END ASC,
-           u.email ASC`
-      )
-      .all() as Array<Record<string, unknown>>;
-    return { enabled: true, accounts: rows };
+    const users = await db.queryAll<Record<string, unknown>>(
+      `SELECT u.id, u.email, u.display_name, m.id AS membership_id, m.role, m.can_approve, m.approval_limit_inr
+       FROM users u
+       JOIN memberships m ON m.user_id = u.id
+       WHERE u.active = 1 AND m.status = 'ACTIVE' AND u.is_demo = 1
+       ORDER BY
+         CASE m.role
+           WHEN 'super_admin' THEN 1
+           WHEN 'government' THEN 2
+           WHEN 'contractor' THEN 3
+           WHEN 'supplier' THEN 4
+           WHEN 'logistics_manager' THEN 5
+           WHEN 'analyst' THEN 6
+           ELSE 10
+         END ASC,
+         u.email ASC`
+    );
+    const grants = await db.queryAll<{ membership_id: string; code: string }>(
+      `SELECT sg.membership_id, s.code FROM site_grants sg JOIN sites s ON s.id = sg.site_id`
+    );
+    const accounts = users.map((u) => ({
+      ...u,
+      site_codes: grants
+        .filter((g) => g.membership_id === u.membership_id)
+        .map((g) => g.code)
+        .join(', '),
+    }));
+    return { enabled: true, accounts };
   });
 
+  // Phase 3.2 - 3.4: Request single-use 6-digit Passwordless Email OTP
+  app.post('/api/v1/auth/otp/request', async (req) => {
+    const body = (req.body ?? {}) as { email?: string };
+    const result = await requestEmailOtp(db, {
+      email: body.email ?? '',
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
+    });
+    return result;
+  });
+
+  // Phase 3.5 - 3.8: Verify 6-digit Email OTP -> Login existing user OR start Onboarding for new user
+  app.post('/api/v1/auth/otp/verify', async (req, reply) => {
+    const body = (req.body ?? {}) as { email?: string; otp?: string; mfaCode?: string };
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+
+    const { email } = await verifyEmailOtp(db, {
+      email: body.email ?? '',
+      otp: body.otp ?? '',
+      ipAddress: ip,
+      userAgent: ua,
+    });
+
+    const now = new Date().toISOString();
+    let user = await db.queryOne<{
+      id: string;
+      email: string;
+      display_name: string;
+      active: number;
+      is_demo: number;
+      is_privileged: number;
+      mfa_enabled: number;
+      onboarding_status: string;
+      approval_status: string;
+    }>(
+      `SELECT id, email, display_name, active, is_demo, is_privileged, mfa_enabled, onboarding_status, approval_status
+       FROM users WHERE LOWER(email) = ?`,
+      [email]
+    );
+
+    if (!user) {
+      // Phase 3.7: Verified new email -> create verified user in ONBOARDING state (never auto-assign org-apex-pilot)
+      const userId = crypto.randomUUID();
+      await db.execute(
+        `INSERT INTO users (
+          id, email, display_name, password_hash, identity_subject, active, email_verified, is_demo,
+          is_privileged, onboarding_status, approval_status, created_at, updated_at
+        ) VALUES (?, ?, ?, '', ?, 1, 1, 0, 0, 'INCOMPLETE', 'ONBOARDING', ?, ?)`,
+        [userId, email, email.split('@')[0], `otp:${email}`, now, now]
+      );
+
+      await db.execute(
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
+         VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'SUCCESS', 'New user verified; starting onboarding', ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, userId, now]
+      );
+
+      const session = await createDbSession(db, { userId, orgId: null, ipAddress: ip, userAgent: ua });
+      const ctx = await loadSessionContext(db, userId, null, session.csrfToken, session.sessionId);
+      setSessionCookie(reply, session.token);
+      return { user: ctx, onboardingRequired: true };
+    }
+
+    if (!user.active || user.approval_status === 'SUSPENDED' || user.approval_status === 'REJECTED') {
+      await db.execute(
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
+         VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'LOCKED', ?, ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, `Account status: ${user.approval_status}`, user.id, now]
+      );
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}. Contact platform administration.`);
+    }
+
+    await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
+
+    // Check membership state
+    const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
+      `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+      [user.id]
+    );
+
+    if (user.approval_status === 'PENDING_APPROVAL' || mem?.status === 'PENDING_APPROVAL') {
+      await db.execute(
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
+         VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'PENDING_APPROVAL', 'Awaiting administrator approval', ?, ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, user.id, mem?.org_id ?? null, now]
+      );
+      throw new AppError(
+        403,
+        'ACCOUNT_PENDING_APPROVAL',
+        'Your organization or privileged account is pending administrator verification and approval.'
+      );
+    }
+
+    if (mem && mem.status === 'SUSPENDED') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your organization membership is suspended.');
+    }
+
+    // Phase 3.8: Privileged account MFA check
+    const requiresMfa = Boolean(user.is_privileged || user.mfa_enabled || (mem && ['super_admin', 'government'].includes(mem.role)));
+    if (requiresMfa && !body.mfaCode) {
+      // Issue a single-use server-side MFA verification challenge token so the user does not have to re-request OTP
+      const mfaToken = crypto.randomBytes(24).toString('hex');
+      await db.execute(
+        `INSERT INTO password_resets (id, user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+        [crypto.randomUUID(), user.id, `mfa:${mfaToken}`, new Date(Date.now() + 5 * 60_000).toISOString(), now]
+      );
+      return {
+        mfaRequired: true,
+        challengeToken: mfaToken,
+        message: 'Privileged / MFA-protected account requires a second verification factor.',
+      };
+    }
+
+    if (requiresMfa && body.mfaCode !== config.privilegedMfaCode) {
+      throw new AppError(401, 'INVALID_MFA', 'Invalid authenticator verification code.');
+    }
+
+    const orgId = mem?.status === 'ACTIVE' ? mem.org_id : null;
+    const session = await createDbSession(db, { userId: user.id, orgId, ipAddress: ip, userAgent: ua });
+    const ctx = await loadSessionContext(db, user.id, orgId, session.csrfToken, session.sessionId);
+
+    await db.execute(
+      `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
+       VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'SUCCESS', ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        email,
+        ip,
+        ua,
+        ctx.onboardingRequired ? 'Verified; resuming onboarding' : 'Signed in via Email OTP',
+        user.id,
+        orgId,
+        now,
+      ]
+    );
+
+    if (orgId) {
+      await recordAuditEvent(db, {
+        orgId,
+        actorId: user.id,
+        action: 'LOGIN_OTP_SUCCESS',
+        entityType: 'user',
+        entityId: user.id,
+        outcome: 'SUCCESS',
+        details: { role: ctx.role },
+      });
+    }
+
+    setSessionCookie(reply, session.token);
+    return { user: ctx, onboardingRequired: ctx.onboardingRequired };
+  });
+
+  // Complete MFA step for privileged accounts after Email OTP verification
+  app.post('/api/v1/auth/mfa/verify', async (req, reply) => {
+    const body = (req.body ?? {}) as { challengeToken?: string; mfaCode?: string };
+    if (!body.challengeToken?.trim() || !body.mfaCode?.trim()) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Challenge token and 6-digit MFA code are required.');
+    }
+    const now = new Date().toISOString();
+    const row = await db.queryOne<{ id: string; user_id: string; expires_at: string }>(
+      `SELECT id, user_id, expires_at FROM password_resets WHERE token = ? AND used_at IS NULL`,
+      [`mfa:${body.challengeToken.trim()}`]
+    );
+    if (!row || row.expires_at < now) {
+      throw new AppError(401, 'INVALID_MFA_CHALLENGE', 'MFA challenge expired or invalid. Restart sign-in.');
+    }
+    if (body.mfaCode.trim() !== config.privilegedMfaCode) {
+      throw new AppError(401, 'INVALID_MFA', 'Invalid authenticator verification code.');
+    }
+    await db.execute('UPDATE password_resets SET used_at = ? WHERE id = ?', [now, row.id]);
+
+    const mem = await db.queryOne<{ org_id: string; status: string }>(
+      `SELECT org_id, status FROM memberships WHERE user_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1`,
+      [row.user_id]
+    );
+    const orgId = mem?.org_id ?? null;
+    const session = await createDbSession(db, {
+      userId: row.user_id,
+      orgId,
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
+    });
+    const ctx = await loadSessionContext(db, row.user_id, orgId, session.csrfToken, session.sessionId);
+
+    if (orgId) {
+      await recordAuditEvent(db, {
+        orgId,
+        actorId: row.user_id,
+        action: 'LOGIN_PRIVILEGED_MFA_SUCCESS',
+        entityType: 'user',
+        entityId: row.user_id,
+        outcome: 'SUCCESS',
+        details: { role: ctx.role },
+      });
+    }
+
+    setSessionCookie(reply, session.token);
+    return { user: ctx, onboardingRequired: ctx.onboardingRequired };
+  });
+
+  // Demo-only quick sign-in endpoint for seeded local pilot personas (only when ENABLE_DEMO_LOGIN=true)
   app.post('/api/v1/auth/login', async (req, reply) => {
     const body = (req.body ?? {}) as { email?: string; password?: string; mfaCode?: string };
     const email = body.email?.trim().toLowerCase();
@@ -71,317 +278,68 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
     if (!email || !password) {
       throw new AppError(422, 'VALIDATION_ERROR', 'Email and password are required.');
     }
-    checkLoginRateLimit(email);
 
-    const user = db
-      .prepare(
-        `SELECT u.id, u.email, u.password_hash, u.active, u.mfa_enabled, m.org_id, m.status AS membership_status
-         FROM users u
-         JOIN memberships m ON m.user_id = u.id
-         WHERE LOWER(u.email) = ?
-         LIMIT 1`
-      )
-      .get(email) as
-      | {
-          id: string;
-          email: string;
-          password_hash: string;
-          active: number;
-          mfa_enabled: number;
-          org_id: string;
-          membership_status: string;
-        }
-      | undefined;
+    const user = await db.queryOne<{
+      id: string;
+      email: string;
+      password_hash: string;
+      active: number;
+      is_demo: number;
+      mfa_enabled: number;
+      org_id: string;
+      membership_status: string;
+    }>(
+      `SELECT u.id, u.email, u.password_hash, u.active, u.is_demo, u.mfa_enabled, m.org_id, m.status AS membership_status
+       FROM users u
+       JOIN memberships m ON m.user_id = u.id
+       WHERE LOWER(u.email) = ?
+       LIMIT 1`,
+      [email]
+    );
 
-    const recordLogin = (outcome: 'SUCCESS' | 'FAILED' | 'LOCKED' | 'PENDING_APPROVAL', reason?: string) => {
-      db.prepare(
-        `INSERT INTO login_history (id, org_id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        user?.org_id ?? null,
-        user?.id ?? null,
-        email,
-        outcome,
-        reason ?? null,
-        req.ip ?? 'local',
-        String(req.headers['user-agent'] ?? 'web'),
-        new Date().toISOString()
-      );
-    };
-
-    if (!user || !verifyPassword(password, user.password_hash)) {
-      recordLogin('FAILED', 'Invalid email or password');
-      if (user) {
-        recordAuditEvent(db, {
-          orgId: user.org_id,
-          actorId: user.id,
-          action: 'LOGIN_FAILED',
-          entityType: 'user',
-          entityId: user.id,
-          outcome: 'DENIED',
-          details: { email },
-        });
-      }
-      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
-    }
-
-    if (user.membership_status === 'PENDING_APPROVAL') {
-      recordLogin('PENDING_APPROVAL', 'Awaiting administrator approval');
+    if (!user || !user.is_demo || !config.enableDemoLogin) {
       throw new AppError(
         403,
-        'ACCOUNT_PENDING_APPROVAL',
-        'Your privileged/government account is awaiting Super Admin approval.'
+        'OTP_REQUIRED',
+        'Standard accounts use passwordless Email OTP sign-in. Enter your email to receive a 6-digit verification code.'
       );
     }
 
+    if (!verifyPassword(password, user.password_hash)) {
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid demo credentials.');
+    }
     if (!user.active || user.membership_status !== 'ACTIVE') {
-      recordLogin('LOCKED', 'Account suspended or inactive');
-      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended or inactive.');
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Demo account is inactive.');
     }
 
-    if (user.mfa_enabled && body.mfaCode !== '123456') {
-      throw new AppError(
-        401,
-        'MFA_REQUIRED',
-        'Multi-factor verification code required (enter 6-digit authenticator code).'
-      );
-    }
-
-    const { token, csrfToken } = createSessionToken(user.id, user.org_id);
-    const ctx = loadSessionContext(db, user.id, user.org_id, csrfToken);
-
-    recordLogin('SUCCESS', 'Signed in');
-    recordAuditEvent(db, {
+    const session = await createDbSession(db, {
+      userId: user.id,
       orgId: user.org_id,
-      actorId: user.id,
-      action: 'LOGIN_SUCCESS',
-      entityType: 'user',
-      entityId: user.id,
-      outcome: 'SUCCESS',
-      details: { role: ctx.role },
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
     });
-
-    reply.setCookie(SESSION_COOKIE_NAME, token, {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: config.cookieSecure,
-      maxAge: 60 * 60 * 12,
-    });
-
+    const ctx = await loadSessionContext(db, user.id, user.org_id, session.csrfToken, session.sessionId);
+    setSessionCookie(reply, session.token);
     return { user: ctx };
-  });
-
-  app.post('/api/v1/auth/register', async (req, reply) => {
-    const body = (req.body ?? {}) as {
-      email?: string;
-      displayName?: string;
-      password?: string;
-      role?: string;
-      phone?: string;
-      department?: string;
-      companyName?: string;
-      address?: string;
-      city?: string;
-      state?: string;
-      pinCode?: string;
-    };
-    const email = body.email?.trim().toLowerCase() ?? '';
-    const displayName = body.displayName?.trim() ?? '';
-    const password = body.password ?? '';
-    const role = (body.role ?? 'contractor').trim();
-    const phone = body.phone?.trim() ?? '';
-    const department = body.department?.trim() ?? '';
-    const companyName = body.companyName?.trim() ?? '';
-    const address = body.address?.trim() ?? '';
-    const city = body.city?.trim() ?? '';
-    const state = body.state?.trim() ?? '';
-    const pinCode = body.pinCode?.trim() ?? '';
-
-    const fieldErrors: Record<string, string> = {};
-    if (!displayName || displayName.length < 2) {
-      fieldErrors.displayName = 'Full name must be at least 2 characters.';
-    }
-    if (!email || !EMAIL_REGEX.test(email)) {
-      fieldErrors.email = 'Enter a valid email address.';
-    }
-    if (password.length < 8) {
-      fieldErrors.password = 'Password must be at least 8 characters.';
-    }
-    if (phone && !PHONE_REGEX.test(phone)) {
-      fieldErrors.phone = 'Enter a valid phone number (7-20 digits/symbols).';
-    }
-    if (pinCode && !/^[0-9]{4,10}$/.test(pinCode)) {
-      fieldErrors.pinCode = 'PIN / postal code must be 4-10 digits.';
-    }
-    if (Object.keys(fieldErrors).length > 0) {
-      throw new AppError(422, 'VALIDATION_ERROR', Object.values(fieldErrors)[0], fieldErrors);
-    }
-
-    const allowedSelfRoles = ['contractor', 'supplier', 'logistics_manager', 'analyst', 'government'];
-    if (!allowedSelfRoles.includes(role)) {
-      throw new AppError(422, 'INVALID_ROLE', 'Selected role cannot be self-registered.');
-    }
-
-    const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email);
-    if (existing) {
-      throw new AppError(409, 'EMAIL_EXISTS', 'An account with this email already exists.');
-    }
-
-    const needsAdminApproval = role === 'government';
-    const verificationToken = crypto.randomBytes(12).toString('hex');
-    const now = new Date().toISOString();
-    const userId = crypto.randomUUID();
-    const memId = crypto.randomUUID();
-    const orgId = 'org-apex-pilot';
-    let linkedSupplierId: string | null = null;
-
-    withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO users (
-          id, email, display_name, password_hash, identity_subject, active, email_verified,
-          verification_token, phone, department, company_name, address, city, state, pin_code, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      ).run(
-        userId,
-        email,
-        displayName,
-        hashPassword(password),
-        `local:${email}`,
-        verificationToken,
-        phone || null,
-        department || null,
-        companyName || null,
-        address || null,
-        city || null,
-        state || null,
-        pinCode || null,
-        now,
-        now
-      );
-
-      if (role === 'supplier') {
-        linkedSupplierId = `sup-reg-${userId.slice(0, 8)}`;
-        const supCode = `SUP-${userId.slice(0, 5).toUpperCase()}`;
-        db.prepare(
-          `INSERT INTO suppliers (
-            id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week, scorecard_period, active, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'PENDING_AUDIT', 7, 100, 'Newly registered supplier (pending audit)', 1, ?, ?)`
-        ).run(linkedSupplierId, orgId, supCode, companyName || `${displayName} Supplies`, now, now);
-      }
-
-      db.prepare(
-        `INSERT INTO memberships (id, org_id, user_id, role, can_approve, approval_limit_inr, status, supplier_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`
-      ).run(memId, orgId, userId, role, needsAdminApproval ? 'PENDING_APPROVAL' : 'ACTIVE', linkedSupplierId, now, now);
-
-      db.prepare(
-        `INSERT INTO site_grants (id, org_id, membership_id, site_id, created_at) VALUES (?, ?, ?, 'site-blr-01', ?)`
-      ).run(crypto.randomUUID(), orgId, memId, now);
-
-      recordAuditEvent(db, {
-        orgId,
-        actorId: userId,
-        action: 'USER_REGISTERED',
-        entityType: 'user',
-        entityId: userId,
-        outcome: 'SUCCESS',
-        details: { role, needsAdminApproval, companyName: companyName || null },
-      });
-    });
-
-    reply.code(201);
-    return {
-      userId,
-      email,
-      displayName,
-      role,
-      phone: phone || null,
-      department: department || null,
-      companyName: companyName || null,
-      address: address || null,
-      city: city || null,
-      state: state || null,
-      pinCode: pinCode || null,
-      status: needsAdminApproval ? 'PENDING_APPROVAL' : 'ACTIVE',
-      verificationToken,
-      message: needsAdminApproval
-        ? 'Account registered and queued for Super Admin approval.'
-        : 'Account registered. You can verify your email using the token or sign in directly.',
-    };
-  });
-
-  app.post('/api/v1/auth/verify-email', async (req) => {
-    const body = (req.body ?? {}) as { token?: string };
-    if (!body.token?.trim()) throw new AppError(422, 'VALIDATION_ERROR', 'Verification token required.');
-    const user = db.prepare('SELECT id FROM users WHERE verification_token = ?').get(body.token.trim()) as
-      | { id: string }
-      | undefined;
-    if (!user) throw new AppError(404, 'INVALID_TOKEN', 'Verification token not found.');
-    db.prepare('UPDATE users SET email_verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?').run(
-      new Date().toISOString(),
-      user.id
-    );
-    return { verified: true };
-  });
-
-  app.post('/api/v1/auth/forgot-password', async (req) => {
-    const body = (req.body ?? {}) as { email?: string };
-    const email = body.email?.trim().toLowerCase();
-    if (!email) throw new AppError(422, 'VALIDATION_ERROR', 'Email is required.');
-    const user = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email) as { id: string } | undefined;
-    if (!user) {
-      return { ok: true, message: 'If the account exists, a reset token has been generated.' };
-    }
-    const token = crypto.randomBytes(12).toString('hex');
-    const now = new Date();
-    const expires = new Date(now.getTime() + 3600_000).toISOString();
-    db.prepare('INSERT INTO password_resets (id, user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      crypto.randomUUID(),
-      user.id,
-      token,
-      expires,
-      now.toISOString()
-    );
-    return { ok: true, resetToken: config.enableDemoLogin ? token : undefined, message: 'Password reset token issued.' };
-  });
-
-  app.post('/api/v1/auth/reset-password', async (req) => {
-    const body = (req.body ?? {}) as { token?: string; newPassword?: string };
-    if (!body.token?.trim() || !body.newPassword || body.newPassword.length < 8) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'Valid reset token and newPassword (min 8 chars) required.');
-    }
-    const row = db
-      .prepare('SELECT * FROM password_resets WHERE token = ? AND used_at IS NULL')
-      .get(body.token.trim()) as { id: string; user_id: string; expires_at: string } | undefined;
-    if (!row || row.expires_at < new Date().toISOString()) {
-      throw new AppError(422, 'INVALID_OR_EXPIRED_TOKEN', 'Reset token is invalid or expired.');
-    }
-    const now = new Date().toISOString();
-    withTransaction(db, () => {
-      db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-        hashPassword(body.newPassword!),
-        now,
-        row.user_id
-      );
-      db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(now, row.id);
-    });
-    return { ok: true, message: 'Password updated successfully.' };
   });
 
   app.post('/api/v1/auth/logout', async (req, reply) => {
     try {
-      const ctx = authenticateRequest(db, req);
+      const ctx = await authenticateSessionOnly(db, req);
       requireCsrf(req, ctx);
-      recordAuditEvent(db, {
-        orgId: ctx.orgId,
-        actorId: ctx.userId,
-        action: 'LOGOUT',
-        entityType: 'user',
-        entityId: ctx.userId,
-        outcome: 'SUCCESS',
-      });
+      if (ctx.sessionId) {
+        await revokeSession(db, ctx.sessionId);
+      }
+      if (ctx.orgId) {
+        await recordAuditEvent(db, {
+          orgId: ctx.orgId,
+          actorId: ctx.userId,
+          action: 'LOGOUT',
+          entityType: 'user',
+          entityId: ctx.userId,
+          outcome: 'SUCCESS',
+        });
+      }
     } catch {
       // clear cookie even if session already expired
     }
@@ -389,23 +347,43 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
     return { ok: true };
   });
 
+  app.post('/api/v1/auth/logout-all', async (req, reply) => {
+    const ctx = await authenticateSessionOnly(db, req);
+    requireCsrf(req, ctx);
+    await revokeAllUserSessions(db, ctx.userId);
+    if (ctx.orgId) {
+      await recordAuditEvent(db, {
+        orgId: ctx.orgId,
+        actorId: ctx.userId,
+        action: 'LOGOUT_ALL_DEVICES',
+        entityType: 'user',
+        entityId: ctx.userId,
+        outcome: 'SUCCESS',
+      });
+    }
+    reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    return { ok: true };
+  });
+
   app.get('/api/v1/me', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateSessionOnly(db, req);
     return { user: ctx };
   });
 
   app.patch('/api/v1/auth/profile', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateSessionOnly(db, req);
     requireCsrf(req, ctx);
     const body = (req.body ?? {}) as {
       displayName?: string;
       phone?: string;
+      jobTitle?: string;
       department?: string;
       companyName?: string;
       address?: string;
       city?: string;
       state?: string;
       pinCode?: string;
+      profileImageUrl?: string;
       mfaEnabled?: boolean;
     };
 
@@ -415,13 +393,13 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
         displayName: 'Display name must be at least 2 characters.',
       });
     }
-    const nextPhone = body.phone !== undefined ? (body.phone.trim() || null) : ctx.phone;
+    const nextPhone = body.phone !== undefined ? body.phone.trim() || null : ctx.phone;
     if (nextPhone && !PHONE_REGEX.test(nextPhone)) {
       throw new AppError(422, 'VALIDATION_ERROR', 'Enter a valid phone number (7-20 digits/symbols).', {
         phone: 'Invalid phone format.',
       });
     }
-    const nextPin = body.pinCode !== undefined ? (body.pinCode.trim() || null) : ctx.pinCode;
+    const nextPin = body.pinCode !== undefined ? body.pinCode.trim() || null : ctx.pinCode;
     if (nextPin && !/^[0-9]{4,10}$/.test(nextPin)) {
       throw new AppError(422, 'VALIDATION_ERROR', 'PIN / postal code must be 4-10 digits.', {
         pinCode: 'PIN code must be 4-10 digits.',
@@ -429,112 +407,105 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await db.execute(
       `UPDATE users
        SET display_name = ?,
            phone = ?,
+           job_title = ?,
            department = ?,
            company_name = ?,
            address = ?,
            city = ?,
            state = ?,
            pin_code = ?,
+           profile_image_url = ?,
            mfa_enabled = ?,
            updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextDisplayName,
-      nextPhone,
-      body.department !== undefined ? (body.department.trim() || null) : ctx.department,
-      body.companyName !== undefined ? (body.companyName.trim() || null) : ctx.companyName,
-      body.address !== undefined ? (body.address.trim() || null) : ctx.address,
-      body.city !== undefined ? (body.city.trim() || null) : ctx.city,
-      body.state !== undefined ? (body.state.trim() || null) : ctx.state,
-      nextPin,
-      body.mfaEnabled !== undefined ? (body.mfaEnabled ? 1 : 0) : ctx.mfaEnabled ? 1 : 0,
-      now,
-      ctx.userId
+       WHERE id = ?`,
+      [
+        nextDisplayName,
+        nextPhone,
+        body.jobTitle !== undefined ? body.jobTitle.trim() || null : ctx.jobTitle,
+        body.department !== undefined ? body.department.trim() || null : ctx.department,
+        body.companyName !== undefined ? body.companyName.trim() || null : ctx.companyName,
+        body.address !== undefined ? body.address.trim() || null : ctx.address,
+        body.city !== undefined ? body.city.trim() || null : ctx.city,
+        body.state !== undefined ? body.state.trim() || null : ctx.state,
+        nextPin,
+        body.profileImageUrl !== undefined ? body.profileImageUrl.trim() || null : ctx.profileImageUrl,
+        body.mfaEnabled !== undefined ? (body.mfaEnabled ? 1 : 0) : ctx.mfaEnabled ? 1 : 0,
+        now,
+        ctx.userId,
+      ]
     );
-    recordAuditEvent(db, {
-      orgId: ctx.orgId,
-      actorId: ctx.userId,
-      action: 'PROFILE_UPDATED',
-      entityType: 'user',
-      entityId: ctx.userId,
-      outcome: 'SUCCESS',
-    });
-    return { user: loadSessionContext(db, ctx.userId, ctx.orgId, ctx.csrfToken) };
-  });
-
-  app.post('/api/v1/auth/change-password', async (req) => {
-    const ctx = authenticateRequest(db, req);
-    requireCsrf(req, ctx);
-    const body = (req.body ?? {}) as { currentPassword?: string; newPassword?: string };
-    if (!body.currentPassword || !body.newPassword || body.newPassword.length < 8) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'Current password and new password (min 8 chars) are required.');
+    if (ctx.orgId) {
+      await recordAuditEvent(db, {
+        orgId: ctx.orgId,
+        actorId: ctx.userId,
+        action: 'PROFILE_UPDATED',
+        entityType: 'user',
+        entityId: ctx.userId,
+        outcome: 'SUCCESS',
+      });
     }
-    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(ctx.userId) as
-      | { password_hash: string }
-      | undefined;
-    if (!row || !verifyPassword(body.currentPassword, row.password_hash)) {
-      throw new AppError(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.');
-    }
-    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-      hashPassword(body.newPassword),
-      new Date().toISOString(),
-      ctx.userId
-    );
-    recordAuditEvent(db, {
-      orgId: ctx.orgId,
-      actorId: ctx.userId,
-      action: 'PASSWORD_CHANGED',
-      entityType: 'user',
-      entityId: ctx.userId,
-      outcome: 'SUCCESS',
-    });
-    return { ok: true, message: 'Password updated successfully.' };
+    return { user: await loadSessionContext(db, ctx.userId, ctx.orgId || null, ctx.csrfToken, ctx.sessionId) };
   });
 
   app.get('/api/v1/auth/login-history', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     const isAdmin = ctx.capabilities.includes('admin:manage');
     const rows = isAdmin
-      ? db.prepare('SELECT * FROM login_history WHERE org_id = ? OR org_id IS NULL ORDER BY created_at DESC LIMIT 50').all(ctx.orgId)
-      : db.prepare('SELECT * FROM login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 25').all(ctx.userId);
+      ? await db.queryAll('SELECT * FROM login_attempts WHERE org_id = ? OR user_id = ? ORDER BY created_at DESC LIMIT 50', [
+          ctx.orgId,
+          ctx.userId,
+        ])
+      : await db.queryAll('SELECT * FROM login_attempts WHERE user_id = ? ORDER BY created_at DESC LIMIT 25', [ctx.userId]);
     return { items: rows };
   });
 
   app.post('/api/v1/admin/users/:id/status', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'admin:manage', 'user');
+    await requireCapability(db, ctx, 'admin:manage', 'user');
     const { id } = req.params as { id: string };
     const body = req.body as { status: 'ACTIVE' | 'SUSPENDED' };
     if (!['ACTIVE', 'SUSPENDED'].includes(body.status)) {
       throw new AppError(422, 'VALIDATION_ERROR', 'status must be ACTIVE or SUSPENDED.');
     }
     const now = new Date().toISOString();
-    db.prepare('UPDATE memberships SET status = ?, updated_at = ? WHERE user_id = ? AND org_id = ?').run(
-      body.status,
-      now,
-      id,
-      ctx.orgId
-    );
-    recordAuditEvent(db, {
-      orgId: ctx.orgId,
-      actorId: ctx.userId,
-      action: `USER_STATUS_${body.status}`,
-      entityType: 'user',
-      entityId: id,
-      outcome: 'SUCCESS',
+    await db.transaction(async (tx) => {
+      await tx.execute('UPDATE memberships SET status = ?, updated_at = ? WHERE user_id = ? AND org_id = ?', [
+        body.status,
+        now,
+        id,
+        ctx.orgId,
+      ]);
+      if (body.status === 'SUSPENDED') {
+        await tx.execute('UPDATE users SET approval_status = ?, updated_at = ? WHERE id = ?', ['SUSPENDED', now, id]);
+        await tx.execute('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND org_id = ? AND revoked_at IS NULL', [
+          now,
+          id,
+          ctx.orgId,
+        ]);
+      } else {
+        await tx.execute('UPDATE users SET approval_status = ?, updated_at = ? WHERE id = ?', ['ACTIVE', now, id]);
+      }
+      await recordAuditEvent(tx, {
+        orgId: ctx.orgId,
+        actorId: ctx.userId,
+        action: `USER_STATUS_${body.status}`,
+        entityType: 'user',
+        entityId: id,
+        outcome: 'SUCCESS',
+      });
     });
     return { ok: true };
   });
 
   app.patch('/api/v1/admin/users/:id/membership', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'admin:manage', 'user');
+    await requireCapability(db, ctx, 'admin:manage', 'user');
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as {
       role?: string;
@@ -542,39 +513,40 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       approvalLimitInr?: number;
       siteIds?: string[];
     };
-    const mem = db
-      .prepare('SELECT * FROM memberships WHERE user_id = ? AND org_id = ?')
-      .get(id, ctx.orgId) as { id: string; role: string; can_approve: number; approval_limit_inr: number } | undefined;
+    const mem = await db.queryOne<{ id: string; role: string; can_approve: number; approval_limit_inr: number }>(
+      'SELECT * FROM memberships WHERE user_id = ? AND org_id = ?',
+      [id, ctx.orgId]
+    );
     if (!mem) throw new AppError(404, 'NOT_FOUND', 'Membership not found.');
 
     const now = new Date().toISOString();
-    withTransaction(db, () => {
-      db.prepare(
+    await db.transaction(async (tx) => {
+      await tx.execute(
         `UPDATE memberships
          SET role = ?, can_approve = ?, approval_limit_inr = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(
-        body.role ?? mem.role,
-        body.canApprove !== undefined ? (body.canApprove ? 1 : 0) : mem.can_approve,
-        body.approvalLimitInr !== undefined ? Number(body.approvalLimitInr) : mem.approval_limit_inr,
-        now,
-        mem.id
+         WHERE id = ? AND org_id = ?`,
+        [
+          body.role ?? mem.role,
+          body.canApprove !== undefined ? (body.canApprove ? 1 : 0) : mem.can_approve,
+          body.approvalLimitInr !== undefined ? Number(body.approvalLimitInr) : mem.approval_limit_inr,
+          now,
+          mem.id,
+          ctx.orgId,
+        ]
       );
 
       if (Array.isArray(body.siteIds) && body.siteIds.length > 0) {
-        db.prepare('DELETE FROM site_grants WHERE membership_id = ? AND org_id = ?').run(mem.id, ctx.orgId);
+        await tx.execute('DELETE FROM site_grants WHERE membership_id = ? AND org_id = ?', [mem.id, ctx.orgId]);
         for (const siteId of body.siteIds) {
-          db.prepare('INSERT OR IGNORE INTO site_grants (id, org_id, membership_id, site_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
-            crypto.randomUUID(),
-            ctx.orgId,
-            mem.id,
-            siteId,
-            now
+          await tx.execute(
+            `INSERT INTO site_grants (id, org_id, membership_id, site_id, created_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT DO NOTHING`,
+            [crypto.randomUUID(), ctx.orgId, mem.id, siteId, now]
           );
         }
       }
 
-      recordAuditEvent(db, {
+      await recordAuditEvent(tx, {
         orgId: ctx.orgId,
         actorId: ctx.userId,
         action: 'MEMBERSHIP_UPDATED',
@@ -589,16 +561,16 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
   });
 
   app.get('/api/v1/admin/permissions', async (req) => {
-    const ctx = authenticateRequest(db, req);
-    requireCapability(db, ctx, 'admin:manage', 'role_permissions');
-    const rows = db.prepare('SELECT * FROM role_permissions ORDER BY role ASC, module ASC').all();
+    const ctx = await authenticateRequest(db, req);
+    await requireCapability(db, ctx, 'admin:manage', 'role_permissions');
+    const rows = await db.queryAll('SELECT * FROM role_permissions ORDER BY role ASC, module ASC');
     return { items: rows };
   });
 
   app.patch('/api/v1/admin/permissions', async (req) => {
-    const ctx = authenticateRequest(db, req);
+    const ctx = await authenticateRequest(db, req);
     requireCsrf(req, ctx);
-    requireCapability(db, ctx, 'admin:manage', 'role_permissions');
+    await requireCapability(db, ctx, 'admin:manage', 'role_permissions');
     const body = req.body as {
       role: string;
       module: string;
@@ -611,7 +583,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       can_assign?: boolean;
       can_export?: boolean;
     };
-    db.prepare(
+    await db.execute(
       `UPDATE role_permissions
        SET can_view = COALESCE(?, can_view),
            can_create = COALESCE(?, can_create),
@@ -621,18 +593,19 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
            can_reject = COALESCE(?, can_reject),
            can_assign = COALESCE(?, can_assign),
            can_export = COALESCE(?, can_export)
-       WHERE role = ? AND module = ?`
-    ).run(
-      body.can_view !== undefined ? (body.can_view ? 1 : 0) : null,
-      body.can_create !== undefined ? (body.can_create ? 1 : 0) : null,
-      body.can_edit !== undefined ? (body.can_edit ? 1 : 0) : null,
-      body.can_delete !== undefined ? (body.can_delete ? 1 : 0) : null,
-      body.can_approve !== undefined ? (body.can_approve ? 1 : 0) : null,
-      body.can_reject !== undefined ? (body.can_reject ? 1 : 0) : null,
-      body.can_assign !== undefined ? (body.can_assign ? 1 : 0) : null,
-      body.can_export !== undefined ? (body.can_export ? 1 : 0) : null,
-      body.role,
-      body.module
+       WHERE role = ? AND module = ?`,
+      [
+        body.can_view !== undefined ? (body.can_view ? 1 : 0) : null,
+        body.can_create !== undefined ? (body.can_create ? 1 : 0) : null,
+        body.can_edit !== undefined ? (body.can_edit ? 1 : 0) : null,
+        body.can_delete !== undefined ? (body.can_delete ? 1 : 0) : null,
+        body.can_approve !== undefined ? (body.can_approve ? 1 : 0) : null,
+        body.can_reject !== undefined ? (body.can_reject ? 1 : 0) : null,
+        body.can_assign !== undefined ? (body.can_assign ? 1 : 0) : null,
+        body.can_export !== undefined ? (body.can_export ? 1 : 0) : null,
+        body.role,
+        body.module,
+      ]
     );
     return { ok: true };
   });

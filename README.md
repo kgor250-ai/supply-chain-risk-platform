@@ -1,31 +1,53 @@
-# AI-Enabled Supply Chain Management & Risk Intelligence Platform (V1.0 + Pilot V0.1)
+# AI-Enabled Supply Chain Management & Risk Intelligence Platform (V3.0 Enterprise Multi-Tenant SaaS)
 
-Enterprise Supply Chain Control Tower and Risk Intelligence web application connecting Government Departments, Contractors, Suppliers, Logistics Managers, Analysts, Planners, Buyers, Warehouse Operators, Operations Approvers, and Administrators on a single unified platform.
+Multi-tenant Enterprise Supply Chain Control Tower and Risk Intelligence platform built with React 19, TypeScript, Fastify, Neon PostgreSQL (with local SQLite fallback strictly for local dev/testing), Passwordless Email OTP (Resend), and 7-Step Enterprise Onboarding.
 
-## Architecture & Operating Modes
+## Architecture & V3.0 Upgrades
 
 | Layer | Implementation | Operating Mode / Notes |
 | --- | --- | --- |
-| Frontend (`apps/web`) | React 19 + TypeScript + Vite | Enterprise light & dark theme (`[data-theme="dark"]`), deep navy collapsible rail (`#0F172A`), teal primary actions (`#0F766E`), global search, live WebSocket banner, responsive at `360px`, `768px`, and `1440px`. |
-| API (`apps/api`) | Fastify + TypeScript + WebSocket (`@fastify/websocket`) | Mounted under `/api/v1`, OpenAPI 3.0 at `/api/v1/openapi.json`, live WS stream at `/api/v1/ws`, signed HTTP-only cookie + CSRF + login rate limiting, granular 8-action RBAC matrix, `Idempotency-Key` enforcement. |
-| Database | SQLite (`node:sqlite`) + SQL Migrations (`001_initial.sql`, `002_v1_enterprise.sql`) | Zero-dependency local DB at `data/pilot.db`. See [ER Diagram](file:///c:/project/project%203/docs/ER_DIAGRAM.md) and [docker-compose.yml](file:///c:/project/project%203/docker-compose.yml) (PostgreSQL 16 + Redis 7). |
-| Worker (`apps/api/src/worker.ts`) | Outbox job processor (`outbox_jobs`) | Processes async risk scans and scoped **CSV, Excel (`.xlsx`), and PDF (`.pdf`)** report exports with bounded retries and dead-letter tracking. |
-| Intelligence & Integrations | Deterministic Rules + Baseline Forecasts + Explicit Connector Status | Rule-based risk alerts (shortage, late PO, dwell, receipt discrepancy, stale feed, warehouse capacity, supplier OTIF, weather, price anomaly), 30d seasonal-naive/fallback forecasts (`SHADOW_ONLY` ML), local GSTIN format check, and consent-based GPS. |
+| Frontend (`apps/web`) | React 19 + TypeScript + Vite | Passwordless Email OTP login, 7-step Onboarding wizard, Clean vs Sample workspace modes, Admin Auth Activity Monitor, dark/light theme, deep navy rail (`#0F172A`), teal primary CTAs (`#0F766E`). |
+| API (`apps/api`) | Fastify + TypeScript + WebSocket (`@fastify/websocket`) | Mounted under `/api/v1`, OpenAPI 3.0 at `/api/v1/openapi.json`, DB-backed HTTP-only sessions (`sessions` table with rotation & `logout-all`), CSRF verification, single-use keyed HMAC-SHA256 Email OTPs, granular RBAC, `Idempotency-Key` support. |
+| Production Database | **Neon PostgreSQL** (`pg` pool + `migrations_pg/`) | Persistent multi-instance cloud storage with FKs, unique constraints, indexes, and RLS policies (`001_v3_postgres.sql`, `002_v3_rls_and_indexes.sql`, `rollback_001.sql`). **Production fails closed (`503 DATABASE_NOT_CONFIGURED`) if `DATABASE_URL` is absent.** |
+| Local Dev / Test DB | SQLite (`node:sqlite`, `migrations/001..004`) | Used strictly for local development & Vitest (`:memory:` / `data/pilot.db`) when `DATABASE_URL` is not set. |
+| Email Delivery | **Resend** (`resend`) | Branded 6-digit OTP HTML emails; handles provider errors explicitly without faking delivery. |
+| Worker (`apps/api/src/worker.ts`) | Outbox job processor (`outbox_jobs`) | Processes async risk scans and scoped CSV, Excel (`.xlsx`), and PDF (`.pdf`) exports. |
+
+## Required Production Environment Variables (Vercel + Neon + Resend)
+
+Set these in **Vercel Project Settings -> Environment Variables**:
+
+| Variable | Description | Example / Requirement |
+| --- | --- | --- |
+| `DATABASE_URL` | **Required in production.** Pooled Neon PostgreSQL connection string (`sslmode=require`). | `postgresql://user:pass@ep-xxx-pooler.region.aws.neon.tech/neondb?sslmode=require` |
+| `RESEND_API_KEY` | **Required for Email OTP delivery.** Resend API key. | `re_xxxxxxxxx` |
+| `EMAIL_FROM` | Verified Resend sender identity. | `Supply Chain Platform <noreply@yourdomain.com>` |
+| `SUPPORT_EMAIL` | Support email shown inside OTP verification emails. | `support@yourdomain.com` |
+| `AUTH_SECRET` | Strong 32+ char secret for signing session cookies. | `openssl rand -hex 32` |
+| `OTP_SECRET` | Strong 32+ char secret for HMAC-SHA256 Email OTP hashing. | `openssl rand -hex 32` |
+| `PRIVILEGED_MFA_CODE` | Second-factor authenticator verification code for privileged/admin MFA checks (pilot). | `123456` (replace with TOTP in full prod) |
+| `ENABLE_DEMO_LOGIN` | Enables seeded Apex Pilot persona quick-login drawer (`false` recommended in live production). | `false` in production / `true` in local pilot |
+| `COOKIE_SECURE` | Set `true` over HTTPS (auto-enabled on Vercel). | `true` |
+
+> **SQLite -> Neon PostgreSQL Migration Utility**: If migrating existing local SQLite rows into Neon PostgreSQL once `DATABASE_URL` is set:
+> ```powershell
+> $env:DATABASE_URL="postgresql://..."
+> npm --workspace=apps/api run build
+> node apps/api/dist/db/migrate.js
+> node apps/api/dist/db/migrate_sqlite_to_pg.js
+> ```
 
 ## Prerequisites & Local Setup
 
 - **Node.js** `>= 22.5` (verified on `v26.13.1`) and **npm** (`11.20.0`)
-- *(Optional)* Docker & Docker Compose for containerized Postgres/Redis
 
 ### 1. Environment Configuration
-
-Copy `.env.example` to `.env` if customizing ports or paths (defaults work out of the box):
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-### 2. Install, Migrate & Seed
+### 2. Install, Migrate & Optional Demo Seed
 
 ```powershell
 npm install
@@ -33,13 +55,7 @@ npm run migrate
 npm run seed
 ```
 
-To wipe and deterministically reseed the local database:
-
-```powershell
-npm run reset:db
-```
-
-### 3. Start Frontend, API, and Worker
+### 3. Start API, Worker, and Frontend
 
 ```powershell
 # Terminal 1 — API + WebSocket server (http://localhost:4000)
@@ -55,45 +71,27 @@ npm run dev:web
 ### 4. Verification Commands
 
 ```powershell
-npm run typecheck   # TypeScript type checks across apps/api and apps/web
-npm run lint        # Workspace lint/type verification
-npm run build       # Production TypeScript & Vite bundle build
-npm run test        # Vitest integration & acceptance suites (V0.1 pilot + V1.0 enterprise)
+npm run typecheck   # TypeScript check across apps/api and apps/web
+npm run lint        # Workspace lint & type verification
+npm run build       # Production TypeScript & Vite build
+npm run test        # Vitest integration, security, multi-tenant & V3.0 OTP/onboarding suites
 ```
 
-## Demo Sign-In Accounts (Development Only)
+## Major Routes & Workflows
 
-All seeded accounts use password **`PilotDemo!2026`** and are selectable on `/login` when `ENABLE_DEMO_LOGIN=true`:
-
-| Email | Role | Landing Route | Scope & Purpose |
-| --- | --- | --- | --- |
-| `superadmin@apex-pilot.local` | `super_admin` | `/admin` | Full V1.0 governance, user approval, permissions, orgs |
-| `gov.officer@apex-pilot.local` | `government` | `/organizations` | Verify companies, approve PRs/projects, regional risks |
-| `contractor@apex-pilot.local` | `contractor` | `/dashboard` | Projects, PR/RFQ/PO creation, inventory, warehouses |
-| `supplier.krn@apex-pilot.local` | `supplier` | `/procurement` | View RFQs, submit supplier quotations, acknowledge POs |
-| `logistics.mgr@apex-pilot.local` | `logistics_manager` | `/shipments` | Fleet (transporters, vehicles, drivers, routes), GPS, shipments |
-| `analyst@apex-pilot.local` | `analyst` | `/dashboard` | Read-only analytics, Excel/PDF/CSV reports, signals |
-| `buyer@apex-pilot.local` | `buyer` | `/dashboard` | V0.1 Buyer control tower, option comparison & execution |
-| `blr.buyer@apex-pilot.local` | `buyer` | `/dashboard` | Site-restricted (`BLR-01` only) isolation verification |
-| `approver@apex-pilot.local` | `operations_approver` | `/approvals` | Independent review (limit ₹5,00,000; `senior.approver` ₹25,00,000) |
-| `warehouse@apex-pilot.local` | `warehouse_operator` | `/warehouses` | Receipts, WMS zones/bins, stock adjustments |
-| `planner@apex-pilot.local` | `planner` | `/planning` | Demand history, baseline forecasts & overrides |
-| `admin@apex-pilot.local` | `platform_admin` | `/admin` | CSV imports, thresholds, audit logs |
-
-## Major Routes & Modules
-
-- `/login` — Sign-in, self-registration (admin approval for Government), and password reset
-- `/dashboard` — Role-aware Control Tower, KPIs, risk distribution chart & source freshness
-- `/organizations` — Module 02: Companies, GSTIN validation, branches, projects & verification workflow
-- `/exceptions` & `/exceptions/:id` — Module 09 & V0.1 Decision Workbench: Risk alerts, evidence, options & closure
+- `/login` — Passwordless Email OTP authentication (email -> 6-digit single-use OTP -> privileged MFA if required; optional local Demo Persona drawer)
+- `/onboarding` — 7-step Enterprise Tenant Onboarding (Personal Info -> Create/Join Organization -> Company Profile & GSTIN -> Industry -> Interests -> Clean Workspace vs Industry Starter Sample Pack -> Review & Submit with draft persistence)
+- `/dashboard` — Personalized multi-tenant Control Tower (organization verification status, industry, interests, zero-state setup guidance or labeled Sample Pack status, scoped KPIs & exception queue)
+- `/organizations` — Companies, GSTIN validation, branches, projects & verification workflow
+- `/exceptions` & `/exceptions/:id` — Risk Intelligence, source evidence, option comparison & resolution closure
 - `/approvals` — Independent decision review & local execution confirmation
-- `/procurement` & `/procurement/:id` — Module 05: PRs, RFQs, supplier quote comparison, GST POs & idempotent GRN receipts
-- `/suppliers` & `/suppliers/:id` — Module 03: Suppliers, comparison tab, scorecards & SKU catalog
-- `/inventory` — Module 06: Transaction stock ledger (`usable`, `reserved`, `quarantined`, `inbound`)
-- `/warehouses` — Module 07: WMS warehouses, capacity utilization, zones, rack/bins & inward/outward log
-- `/shipments` & `/shipments/:id` — Module 08: Shipments, transporters, vehicles, drivers, routes & consent-based GPS
-- `/planning` — Module 04 & Forecasting: Demand history, 30d seasonal-naive/fallback forecasts, external weather/price signals
-- `/imports` — CSV templates, preview validation, commit & predecessor-linked replay
-- `/reports` — Module 10: 8 scoped reports with **Excel (`.xlsx`), PDF (`.pdf`), and CSV** exports
-- `/profile` — User profile, MFA toggle, login history & granular role permission matrix
-- `/admin` — Memberships, user approval/suspension, risk thresholds, job retry & audit log
+- `/procurement` & `/procurement/:id` — PRs, RFQs, supplier quote comparison, GST POs & idempotent GRN receipts
+- `/suppliers` & `/suppliers/:id` — Suppliers, comparison tab, scorecards & SKU catalog
+- `/inventory` — Transaction stock ledger (`usable`, `reserved`, `quarantined`, `inbound`)
+- `/warehouses` — WMS warehouses, capacity utilization, zones, rack/bins & inward/outward log
+- `/shipments` & `/shipments/:id` — Shipments, fleet assignment, milestones & consent-based GPS
+- `/planning` — Demand history, deterministic baseline forecasts, overrides & external signals
+- `/imports` — CSV templates, preview validation, commit & replay
+- `/reports` — Scoped reports with **Excel (`.xlsx`), PDF (`.pdf`), and CSV** exports
+- `/profile` — User profile, second-factor MFA toggle, OTP login history & Sign Out All Devices
+- `/admin` — Invitations, membership approval/rejection, **Authentication & OTP Activity Monitor** (with CSV export), risk thresholds, sample pack removal, job retry & audit log

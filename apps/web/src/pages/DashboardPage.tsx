@@ -7,6 +7,27 @@ import { SeverityBadge, StatusBadge } from '../components/StatusBadge';
 interface DashboardSummary {
   asOf: string;
   scope: { siteIds: string[]; from: string; to: string };
+  workspace?: {
+    orgId: string;
+    orgName: string;
+    orgVerificationStatus: string;
+    industry: string | null;
+    workspaceMode: string;
+    interests: string[];
+    hasActiveSamplePack: boolean;
+    sampleIndustry: string | null;
+  };
+  modules?: {
+    totalSuppliers: number;
+    qualifiedSuppliers: number;
+    totalPurchaseOrders: number;
+    totalWarehouses: number;
+    totalProjects: number;
+    activeShipments: number;
+    totalInventoryItems: number;
+    unreadNotifications: number;
+  };
+  recentActivities?: Array<{ id: string; action: string; entity_type: string; actor_name: string | null; created_at: string }>;
   kpis: {
     openCriticalHigh: {
       value: number;
@@ -139,26 +160,77 @@ export function DashboardPage({ user }: { user: SessionUser }) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <ErrorBanner error={error} onRetry={loadData} />
 
-      <div className="card" style={{ padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <div>
-          <strong>Role Workspace:</strong> <span className="badge badge-teal">{user.role}</span>{' '}
-          <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            {user.role === 'government' && 'Authorized infrastructure projects, compliance, contractor performance & regional risk signals.'}
-            {user.role === 'contractor' && 'Active projects, material requirements, procurement orders, warehouse readiness & project risks.'}
-            {user.role === 'supplier' && 'Received RFQs, submitted quotations, accepted orders & delivery performance.'}
-            {user.role === 'logistics_manager' && 'Assigned shipments, fleet availability, routes, freight cost & delay alerts.'}
-            {user.role === 'super_admin' && 'Platform-wide governance, pending verifications, integrations, critical risks & audit activity.'}
-            {user.role === 'analyst' && 'Demand & supply trends, supplier reliability, risk distribution & scoped analytics.'}
-            {!['government', 'contractor', 'supplier', 'logistics_manager', 'super_admin', 'analyst'].includes(user.role) && 'Operational risk alerts, inventory positions, open orders & human-approved actions.'}
-          </span>
+      <div className="card" style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 14 }}>Welcome, {user.displayName}</strong>
+              <span className="badge badge-low">{summary?.workspace?.orgName ?? user.orgName}</span>
+              <span className="badge badge-teal">{user.role}</span>
+              {summary?.workspace?.orgVerificationStatus && (
+                <StatusBadge status={summary.workspace.orgVerificationStatus} />
+              )}
+              {summary?.workspace?.industry && (
+                <span className="badge badge-low">{summary.workspace.industry}</span>
+              )}
+              {summary?.workspace?.hasActiveSamplePack && (
+                <span className="badge badge-high">Sample Pack Active ({summary.workspace.sampleIndustry})</span>
+              )}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+              {user.role === 'government' && 'Authorized infrastructure projects, compliance, contractor performance & regional risk signals.'}
+              {user.role === 'contractor' && 'Active projects, material requirements, procurement orders, warehouse readiness & project risks.'}
+              {user.role === 'supplier' && 'Received RFQs, submitted quotations, accepted orders & delivery performance.'}
+              {user.role === 'logistics_manager' && 'Assigned shipments, fleet availability, routes, freight cost & delay alerts.'}
+              {user.role === 'super_admin' && 'Platform-wide governance, pending verifications, integrations, critical risks & audit activity.'}
+              {user.role === 'analyst' && 'Demand & supply trends, supplier reliability, risk distribution & scoped analytics.'}
+              {!['government', 'contractor', 'supplier', 'logistics_manager', 'super_admin', 'analyst'].includes(user.role) && 'Operational risk alerts, inventory positions, open orders & human-approved actions.'}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-sm" onClick={loadData}>Refresh</button>
+            <Link to="/organizations" className="btn btn-sm">Projects &amp; Orgs</Link>
+            <Link to="/warehouses" className="btn btn-sm">Warehouses</Link>
+            <Link to="/reports" className="btn btn-sm">Analytics &amp; Exports</Link>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-sm" onClick={loadData}>Refresh</button>
-          <Link to="/organizations" className="btn btn-sm">Projects &amp; Orgs</Link>
-          <Link to="/warehouses" className="btn btn-sm">Warehouses</Link>
-          <Link to="/reports" className="btn btn-sm">Analytics &amp; Exports</Link>
-        </div>
+
+        {(summary?.workspace?.interests?.length ?? 0) > 0 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11.5 }}>
+            <span style={{ color: 'var(--text-muted)' }}>Focus Areas:</span>
+            {summary?.workspace?.interests.map((intItem) => (
+              <span key={intItem} className="badge badge-low">{intItem}</span>
+            ))}
+          </div>
+        )}
+
+        {summary?.modules && (
+          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px solid var(--border-subtle)', fontSize: 12 }}>
+            <span>Suppliers: <strong>{summary.modules.totalSuppliers}</strong> ({summary.modules.qualifiedSuppliers} qualified)</span>
+            <span>POs: <strong>{summary.modules.totalPurchaseOrders}</strong></span>
+            <span>Inventory SKUs: <strong>{summary.modules.totalInventoryItems}</strong></span>
+            <span>Warehouses: <strong>{summary.modules.totalWarehouses}</strong></span>
+            <span>Projects: <strong>{summary.modules.totalProjects}</strong></span>
+            <span>Active Shipments: <strong>{summary.modules.activeShipments}</strong></span>
+          </div>
+        )}
       </div>
+
+      {summary?.workspace?.workspaceMode === 'CLEAN' &&
+        summary.modules &&
+        summary.modules.totalSuppliers === 0 &&
+        summary.modules.totalPurchaseOrders === 0 && (
+          <div className="banner banner-ok" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong>Clean Enterprise Workspace Ready:</strong> Showing live zero-state counts for{' '}
+              <strong>{summary.workspace.orgName}</strong>. Import CSV templates or add your first suppliers, materials, and POs to begin tracking risk.
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Link to="/imports" className="btn btn-primary btn-sm">Import CSV Data</Link>
+              <Link to="/suppliers" className="btn btn-sm">Add First Supplier</Link>
+            </div>
+          </div>
+        )}
 
       {summary && summary.freshness.staleFeedCount > 0 && (
         <div className="banner banner-warn">

@@ -21,9 +21,12 @@
     "@fastify/multipart": "^9.0.3",
     "@fastify/websocket": "^11.3.8",
     "@types/pdfkit": "^0.17.7",
+    "@types/pg": "^8.23.1",
     "exceljs": "^4.4.0",
     "fastify": "^5.3.2",
-    "pdfkit": "^0.21.0"
+    "pdfkit": "^0.21.0",
+    "pg": "^8.23.1",
+    "resend": "^6.48.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

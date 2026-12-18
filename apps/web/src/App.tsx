@@ -11,6 +11,7 @@ import { ExceptionsPage } from './pages/ExceptionsPage';
 import { ImportsPage } from './pages/ImportsPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { LoginPage } from './pages/LoginPage';
+import { OnboardingPage } from './pages/OnboardingPage';
 import { OrganizationsPage } from './pages/OrganizationsPage';
 import { PlanningPage } from './pages/PlanningPage';
 import { ProcurementPage } from './pages/ProcurementPage';
@@ -37,7 +38,7 @@ const ROUTE_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/imports', title: 'CSV Ingestion & Replay' },
   { prefix: '/reports', title: 'Analytics, Reports & Exports' },
   { prefix: '/profile', title: 'User Profile, MFA & Permissions' },
-  { prefix: '/admin', title: 'Super Admin, Thresholds & Audit' },
+  { prefix: '/admin', title: 'Super Admin, Thresholds & Auth Monitor' },
 ];
 
 function getDefaultRouteForRole(role: string): string {
@@ -53,7 +54,7 @@ function getDefaultRouteForRole(role: string): string {
       return '/shipments';
     case 'platform_admin':
     case 'super_admin':
-      return '/admin';
+      return '/dashboard';
     case 'supplier':
       return '/procurement';
     case 'government':
@@ -144,10 +145,21 @@ export function App() {
   return (
     <BrowserRouter>
       {user ? (
-        <Routes>
-          <Route path="/login" element={<Navigate to={getDefaultRouteForRole(user.role)} replace />} />
-          <Route path="/*" element={<AuthenticatedApp user={user} onLogout={handleLogout} onUserUpdate={handleLogin} />} />
-        </Routes>
+        user.onboardingRequired ? (
+          <Routes>
+            <Route
+              path="/onboarding"
+              element={<OnboardingPage user={user} onCompleted={handleLogin} onLogout={handleLogout} />}
+            />
+            <Route path="*" element={<Navigate to="/onboarding" replace />} />
+          </Routes>
+        ) : (
+          <Routes>
+            <Route path="/login" element={<Navigate to={getDefaultRouteForRole(user.role)} replace />} />
+            <Route path="/onboarding" element={<Navigate to={getDefaultRouteForRole(user.role)} replace />} />
+            <Route path="/*" element={<AuthenticatedApp user={user} onLogout={handleLogout} onUserUpdate={handleLogin} />} />
+          </Routes>
+        )
       ) : (
         <Routes>
           <Route path="/login" element={<LoginPage onSuccess={handleLogin} />} />
