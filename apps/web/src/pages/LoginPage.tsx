@@ -18,6 +18,19 @@ interface DemoAccount {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function sanitizePublicAuthError(err: unknown, fallback: string): Error {
+  if (err instanceof ApiError) {
+    if (err.code === 'DATABASE_NOT_CONFIGURED' || err.code === 'DB_UNAVAILABLE') {
+      return new Error('Authentication service is temporarily unavailable. Please try again shortly.');
+    }
+    if (err.code === 'EMAIL_PROVIDER_NOT_CONFIGURED' || err.code === 'EMAIL_TOKEN_REVOKED') {
+      return new Error('Verification email delivery is currently unavailable. Please contact your administrator.');
+    }
+    return err;
+  }
+  return err instanceof Error ? err : new Error(fallback);
+}
+
 function GoogleLogoSvg() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
@@ -178,7 +191,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
 
   const handleGoogleSignIn = () => {
     if (!providers.googleEnabled) {
-      setError(new Error('Google Sign-In is unavailable until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured.'));
+      setError(new Error('Google Sign-In is currently unavailable. Please sign in with your work email.'));
       return;
     }
     setError(null);
@@ -241,7 +254,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
       resetOtpBoxes(res.expiresInSeconds, res.resendCooldownSeconds);
       setInfoMsg(res.message);
     } catch (err) {
-      setError(err);
+      setError(sanitizePublicAuthError(err, 'Unable to resend verification code.'));
     } finally {
       setLoading(false);
     }
@@ -295,7 +308,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
         onSuccess(res.user);
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err : new Error('Unable to complete sign in.'));
+      setError(sanitizePublicAuthError(err, 'Unable to complete sign in.'));
     } finally {
       setLoading(false);
     }
@@ -368,7 +381,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
       resetOtpBoxes(res.expiresInSeconds, res.resendCooldownSeconds);
       setInfoMsg(res.message);
     } catch (err) {
-      setError(err);
+      setError(sanitizePublicAuthError(err, 'Unable to send verification code.'));
     } finally {
       setLoading(false);
     }
@@ -438,7 +451,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
       resetOtpBoxes(res.expiresInSeconds, res.resendCooldownSeconds);
       setInfoMsg(res.message);
     } catch (err) {
-      setError(err);
+      setError(sanitizePublicAuthError(err, 'Unable to complete account registration right now.'));
     } finally {
       setLoading(false);
     }
@@ -623,7 +636,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                 type="button"
                 className="btn"
                 onClick={handleGoogleSignIn}
-                disabled={loading || googleRedirecting || !providers.googleEnabled}
+                disabled={loading || googleRedirecting}
                 style={{
                   width: '100%',
                   justifyContent: 'center',
@@ -633,15 +646,12 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   background: '#ffffff',
                   color: '#0f172a',
                   borderColor: 'var(--border-strong)',
+                  opacity: providers.googleEnabled ? 1 : 0.72,
                 }}
               >
                 <GoogleLogoSvg />
                 <span>
-                  {googleRedirecting
-                    ? 'Redirecting to Google...'
-                    : providers.googleEnabled
-                      ? 'Continue with Google'
-                      : 'Continue with Google (Setup Required)'}
+                  {googleRedirecting ? 'Redirecting to Google...' : 'Continue with Google'}
                 </span>
               </button>
 
