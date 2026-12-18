@@ -16,6 +16,7 @@
     "dev:api": "npm --workspace=apps/api run dev",
     "dev:worker": "npm --workspace=apps/api run worker",
     "dev:web": "npm --workspace=apps/web run dev",
+    "gmail:token": "npm --workspace=apps/api run gmail:token",
     "build": "npm --workspace=apps/api run build && npm --workspace=apps/web run build",
     "typecheck": "npm --workspace=apps/api run typecheck && npm --workspace=apps/web run typecheck",
     "lint": "npm --workspace=apps/api run lint && npm --workspace=apps/web run lint",
