@@ -107,23 +107,26 @@ export function ApprovalsPage({ user }: { user: SessionUser }) {
               Side-by-side proposal impact, frozen evidence snapshot, separation-of-duties enforcement, and execution confirmation.
             </p>
           </div>
-          <select
-            className="select select-sm"
-            value={statusFilter}
-            aria-label="Approval status filter"
-            onChange={(e) => {
-              const next = new URLSearchParams(searchParams);
-              if (e.target.value === 'all') next.delete('status');
-              else next.set('status', e.target.value);
-              setSearchParams(next, { replace: true });
-            }}
-          >
-            <option value="all">All Decisions</option>
-            <option value="Submitted">Pending Review (Submitted)</option>
-            <option value="Approved">Approved (Awaiting Execution)</option>
-            <option value="Confirmed">Confirmed</option>
-            <option value="Rejected">Rejected</option>
-          </select>
+          <div className="filter-row">
+            <select
+              className="select select-sm"
+              value={statusFilter}
+              aria-label="Approval status filter"
+              onChange={(e) => {
+                const next = new URLSearchParams(searchParams);
+                if (e.target.value === 'all') next.delete('status');
+                else next.set('status', e.target.value);
+                setSearchParams(next, { replace: true });
+              }}
+            >
+              <option value="all">All Decisions</option>
+              <option value="Submitted">Pending Review (Submitted)</option>
+              <option value="Approved">Approved (Awaiting Execution)</option>
+              <option value="Confirmed">Confirmed</option>
+              <option value="Rejected">Rejected</option>
+            </select>
+            <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
+          </div>
         </div>
 
         {loading ? (
@@ -204,7 +207,7 @@ export function ApprovalsPage({ user }: { user: SessionUser }) {
                   </div>
                 </div>
 
-                <div style={{ fontSize: 12, background: '#fff', border: '1px solid var(--border-subtle)', borderRadius: 6, padding: 10, marginBottom: 12 }}>
+                <div style={{ fontSize: 12, background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 6, padding: 10, marginBottom: 12 }}>
                   <div style={{ fontWeight: 600, marginBottom: 4 }}>Frozen Evidence Snapshot</div>
                   <div>Assumptions: {selected.assumptions}</div>
                   <div className="mono" style={{ fontSize: 11.5, marginTop: 4, color: 'var(--text-secondary)' }}>

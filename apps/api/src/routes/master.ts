@@ -69,6 +69,31 @@ export function registerMasterRoutes(app: FastifyInstance, db: DatabaseSync) {
     return { product: db.prepare('SELECT * FROM products WHERE id = ?').get(id) };
   });
 
+  app.patch('/api/v1/products/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'products:write', 'product');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT * FROM products WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Product not found.');
+    const body = (req.body ?? {}) as { name?: string; category?: string; unitCost?: number; safetyStockDefault?: number };
+    db.prepare(
+      `UPDATE products SET name = ?, category = ?, unit_cost = ?, safety_stock_default = ?, updated_at = ?
+       WHERE id = ? AND org_id = ?`
+    ).run(
+      body.name?.trim() || String(existing.name),
+      body.category?.trim() || String(existing.category),
+      body.unitCost !== undefined ? Number(body.unitCost) : Number(existing.unit_cost),
+      body.safetyStockDefault !== undefined ? Number(body.safetyStockDefault) : Number(existing.safety_stock_default),
+      new Date().toISOString(),
+      id,
+      ctx.orgId
+    );
+    return { product: db.prepare('SELECT * FROM products WHERE id = ?').get(id) };
+  });
+
   app.get('/api/v1/suppliers', async (req) => {
     const ctx = authenticateRequest(db, req);
     const query = req.query as { qualification?: string; search?: string; siteId?: string };
@@ -175,5 +200,56 @@ export function registerMasterRoutes(app: FastifyInstance, db: DatabaseSync) {
     );
     reply.code(201);
     return { supplier: db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id) };
+  });
+
+  app.patch('/api/v1/suppliers/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'suppliers:write', 'supplier');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT * FROM suppliers WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Supplier not found.');
+
+    const body = (req.body ?? {}) as {
+      name?: string;
+      qualificationStatus?: string;
+      leadTimeDays?: number;
+      capacityPerWeek?: number;
+    };
+    db.prepare(
+      `UPDATE suppliers
+       SET name = ?, qualification_status = ?, lead_time_days = ?, capacity_per_week = ?, updated_at = ?
+       WHERE id = ? AND org_id = ?`
+    ).run(
+      body.name?.trim() || String(existing.name),
+      body.qualificationStatus ?? String(existing.qualification_status),
+      body.leadTimeDays !== undefined ? Number(body.leadTimeDays) : Number(existing.lead_time_days),
+      body.capacityPerWeek !== undefined ? Number(body.capacityPerWeek) : Number(existing.capacity_per_week),
+      new Date().toISOString(),
+      id,
+      ctx.orgId
+    );
+    return { supplier: db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id) };
+  });
+
+  app.delete('/api/v1/suppliers/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'suppliers:write', 'supplier');
+    const { id } = req.params as { id: string };
+    const openPos = db
+      .prepare("SELECT COUNT(*) AS cnt FROM purchase_orders WHERE supplier_id = ? AND org_id = ? AND status NOT IN ('Received', 'Completed', 'Cancelled')")
+      .get(id, ctx.orgId) as { cnt: number };
+    if (openPos.cnt > 0) {
+      throw new AppError(409, 'SUPPLIER_HAS_OPEN_POS', 'Cannot remove supplier with open purchase orders.');
+    }
+    db.prepare('UPDATE suppliers SET active = 0, updated_at = ? WHERE id = ? AND org_id = ?').run(
+      new Date().toISOString(),
+      id,
+      ctx.orgId
+    );
+    return { deleted: true, id };
   });
 }

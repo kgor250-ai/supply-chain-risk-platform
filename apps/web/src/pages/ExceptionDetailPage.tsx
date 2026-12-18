@@ -453,7 +453,7 @@ export function ExceptionDetailPage({ user }: { user: SessionUser }) {
               return (
                 <div
                   key={dec.id}
-                  style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 14, background: '#fff' }}
+                  style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 14, background: 'var(--bg-surface)' }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
                     <div>

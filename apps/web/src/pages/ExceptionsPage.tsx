@@ -96,11 +96,14 @@ export function ExceptionsPage({ user }: { user: SessionUser }) {
               Deduplicated operational alerts across shortages, late POs, dwell, receipt discrepancies, and stale feeds.
             </p>
           </div>
-          {user.capabilities.includes('exceptions:manage') && (
-            <button type="button" className="btn btn-primary" disabled={scanning} onClick={runScan}>
-              {scanning ? 'Scanning...' : 'Run Risk Detection Scan'}
-            </button>
-          )}
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
+            {user.capabilities.includes('exceptions:manage') && (
+              <button type="button" className="btn btn-primary" disabled={scanning} onClick={runScan}>
+                {scanning ? 'Scanning...' : 'Run Risk Detection Scan'}
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="filter-row" style={{ marginBottom: 12 }}>
@@ -137,6 +140,12 @@ export function ExceptionsPage({ user }: { user: SessionUser }) {
             <option value="SHIPMENT_DWELL">Shipment Dwell</option>
             <option value="RECEIPT_DISCREPANCY">Receipt Discrepancy</option>
             <option value="DATA_FRESHNESS">Data Freshness</option>
+            <option value="SUPPLIER_HIGH_RISK">Supplier High Risk</option>
+            <option value="WAREHOUSE_CAPACITY">Warehouse Capacity</option>
+            <option value="WEATHER_DISRUPTION">Weather Disruption</option>
+            <option value="PRICE_ANOMALY">Price Anomaly</option>
+            <option value="DEMAND_SUPPLY_IMBALANCE">Demand/Supply Imbalance</option>
+            <option value="REORDER_THRESHOLD">Reorder Threshold</option>
           </select>
           <select className="select select-sm" value={ownerId} onChange={(e) => setFilter('owner_id', e.target.value)} aria-label="Owner filter">
             <option value="all">All Owners</option>

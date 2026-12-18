@@ -79,8 +79,8 @@ export function seedV1Enterprise(db: DatabaseSync): void {
 
     for (const u of v1Users) {
       db.prepare(
-        `INSERT OR IGNORE INTO users (id, email, display_name, password_hash, identity_subject, active, email_verified, mfa_enabled, phone, department, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, 1, 0, '+91-9845000000', ?, ?, ?)`
+        `INSERT OR IGNORE INTO users (id, email, display_name, password_hash, identity_subject, active, email_verified, mfa_enabled, is_demo, phone, department, company_name, address, city, state, pin_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 1, 0, 1, '+91-9845000000', ?, 'Apex Precision Components', 'Plot 42, Peenya Industrial Area Phase II', 'Bengaluru', 'Karnataka', '560058', ?, ?)`
       ).run(u.id, u.email, u.name, pwHash, `local:${u.email}`, u.dept, now, now);
 
       const memId = `mem-${u.id}`;

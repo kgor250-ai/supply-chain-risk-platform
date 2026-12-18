@@ -59,6 +59,8 @@ export function PurchaseOrderDetailPage({ user }: { user: SessionUser }) {
   const [idemKey, setIdemKey] = useState(`idem-rcpt-${Date.now()}`);
   const [acceptedQty, setAcceptedQty] = useState(40);
   const [quarantinedQty, setQuarantinedQty] = useState(0);
+  const [cancelReason, setCancelReason] = useState('');
+  const [newDueDate, setNewDueDate] = useState('');
 
   const load = async () => {
     if (!id) return;
@@ -69,6 +71,7 @@ export function PurchaseOrderDetailPage({ user }: { user: SessionUser }) {
       setDetail(res);
       if (res.lines[0]) {
         setAcceptedQty(Math.min(40, res.lines[0].remaining_qty));
+        setNewDueDate(res.lines[0].due_date);
       }
     } catch (err) {
       setError(err);
@@ -82,17 +85,27 @@ export function PurchaseOrderDetailPage({ user }: { user: SessionUser }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  const transitionPo = async (action: 'issue' | 'acknowledge' | 'cancel') => {
+  const transitionPo = async (action: 'issue' | 'acknowledge' | 'cancel' | 'update_due_date') => {
     if (!detail) return;
+    if (action === 'cancel' && !cancelReason.trim()) {
+      setError(new Error('Provide a cancellation reason before cancelling the PO.'));
+      return;
+    }
     setBusy(true);
     setError(null);
     setMsg(null);
     try {
-      const reason = action === 'cancel' ? 'Cancelled by buyer in local pilot' : undefined;
       await apiRequest(`/purchase-orders/${detail.purchaseOrder.id}/transitions`, {
         method: 'POST',
-        body: JSON.stringify({ action, expectedRevision: detail.purchaseOrder.revision, reason }),
+        body: JSON.stringify({
+          action,
+          expectedRevision: detail.purchaseOrder.revision,
+          reason: action === 'cancel' ? cancelReason.trim() : undefined,
+          newDueDate: action === 'update_due_date' ? newDueDate : undefined,
+          lineId: action === 'update_due_date' ? detail.lines[0]?.id : undefined,
+        }),
       });
+      setCancelReason('');
       setMsg(`PO ${action} succeeded.`);
       await load();
     } catch (err) {
@@ -165,7 +178,7 @@ export function PurchaseOrderDetailPage({ user }: { user: SessionUser }) {
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             {po.status === 'Draft' && user.capabilities.includes('po:write') && (
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => transitionPo('issue')}>
                 Issue PO
@@ -175,6 +188,34 @@ export function PurchaseOrderDetailPage({ user }: { user: SessionUser }) {
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => transitionPo('acknowledge')}>
                 Acknowledge PO
               </button>
+            )}
+            {['Draft', 'Issued', 'Acknowledged', 'Partially Received'].includes(po.status) && user.capabilities.includes('po:write') && detail.lines[0] && (
+              <>
+                <input
+                  type="date"
+                  className="input input-sm"
+                  value={newDueDate}
+                  onChange={(e) => setNewDueDate(e.target.value)}
+                  aria-label="New agreed due date"
+                />
+                <button type="button" className="btn btn-sm" disabled={busy || !newDueDate} onClick={() => transitionPo('update_due_date')}>
+                  Update Due Date
+                </button>
+              </>
+            )}
+            {['Draft', 'Issued', 'Acknowledged'].includes(po.status) && user.capabilities.includes('po:write') && (
+              <>
+                <input
+                  className="input input-sm"
+                  placeholder="Cancellation reason..."
+                  value={cancelReason}
+                  onChange={(e) => setCancelReason(e.target.value)}
+                  style={{ width: 170 }}
+                />
+                <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={() => transitionPo('cancel')}>
+                  Cancel PO
+                </button>
+              </>
             )}
           </div>
         </div>

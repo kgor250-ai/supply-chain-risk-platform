@@ -27,6 +27,7 @@ export function WarehousesPage({ user }: { user: SessionUser }) {
   const [actType, setActType] = useState<'INWARD' | 'OUTWARD' | 'PICK_PACK' | 'DISPATCH' | 'INSPECTION'>('PICK_PACK');
   const [actQty, setActQty] = useState(5);
   const [actNotes, setActNotes] = useState('');
+  const [whSearch, setWhSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -80,8 +81,18 @@ export function WarehousesPage({ user }: { user: SessionUser }) {
         <LoadingState />
       ) : (
         <>
+          <div className="card" style={{ padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="filter-row">
+              <input className="input input-sm" placeholder="Search warehouse code, name, location..." value={whSearch} onChange={(e) => setWhSearch(e.target.value)} />
+              {whSearch && <button type="button" className="btn btn-sm" onClick={() => setWhSearch('')}>Clear</button>}
+            </div>
+            <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
+          </div>
+
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 }}>
-            {warehouses.map((w) => (
+            {warehouses
+              .filter((w) => !whSearch.trim() || `${w.code} ${w.name} ${w.location} ${w.manager_name}`.toLowerCase().includes(whSearch.trim().toLowerCase()))
+              .map((w) => (
               <button
                 key={w.id}
                 type="button"

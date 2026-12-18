@@ -16,6 +16,7 @@ import { registerIntelligenceRoutes } from './routes/intelligence.js';
 import { registerMasterRoutes } from './routes/master.js';
 import { registerOperationsRoutes } from './routes/operations.js';
 import { registerOrganizationRoutes } from './routes/organizations.js';
+import { registerSearchRoutes } from './routes/search.js';
 import { registerV1ModuleRoutes } from './routes/v1Modules.js';
 
 export function buildApp(customDb?: DatabaseSync): FastifyInstance {
@@ -124,6 +125,7 @@ export function buildApp(customDb?: DatabaseSync): FastifyInstance {
 
   registerAuthRoutes(app, db);
   registerOrganizationRoutes(app, db);
+  registerSearchRoutes(app, db);
   registerMasterRoutes(app, db);
   registerOperationsRoutes(app, db);
   registerControlTowerRoutes(app, db);

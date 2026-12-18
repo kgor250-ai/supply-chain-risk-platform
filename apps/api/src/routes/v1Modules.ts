@@ -81,9 +81,25 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
   // Module 04: Demand & Supply External Signals + Customer Orders
   app.get('/api/v1/signals', async (req) => {
     const ctx = authenticateRequest(db, req);
+    const q = (req.query ?? {}) as { search?: string; signal_type?: string; severity?: string };
+    const params: string[] = [ctx.orgId];
+    let where = 'WHERE org_id = ?';
+    if (q.signal_type && q.signal_type !== 'all') {
+      where += ' AND signal_type = ?';
+      params.push(q.signal_type);
+    }
+    if (q.severity && q.severity !== 'all') {
+      where += ' AND severity = ?';
+      params.push(q.severity);
+    }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(title) LIKE ? OR LOWER(value_text) LIKE ? OR LOWER(COALESCE(location, \'\')) LIKE ? OR LOWER(COALESCE(material_sku, \'\')) LIKE ?)';
+      params.push(s, s, s, s);
+    }
     const items = db
-      .prepare('SELECT * FROM external_signals WHERE org_id = ? ORDER BY observed_at DESC')
-      .all(ctx.orgId);
+      .prepare(`SELECT * FROM external_signals ${where} ORDER BY observed_at DESC`)
+      .all(...params);
     return { items };
   });
 
@@ -127,10 +143,31 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
     return { signal: db.prepare('SELECT * FROM external_signals WHERE id = ?').get(id) };
   });
 
+  app.delete('/api/v1/signals/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'signals:write', 'external_signal');
+    const { id } = req.params as { id: string };
+    db.prepare('DELETE FROM external_signals WHERE id = ? AND org_id = ?').run(id, ctx.orgId);
+    return { deleted: true, id };
+  });
+
   app.get('/api/v1/customer-orders', async (req) => {
     const ctx = authenticateRequest(db, req);
-    const siteIds = resolveScopedSiteIds(db, ctx, (req.query as Record<string, string>)?.site_id, 'customer_order');
+    const q = (req.query ?? {}) as { site_id?: string; search?: string; status?: string };
+    const siteIds = resolveScopedSiteIds(db, ctx, q.site_id, 'customer_order');
     const placeholders = sqlInPlaceholders(siteIds);
+    const params: string[] = [ctx.orgId, ...siteIds];
+    let where = `WHERE co.org_id = ? AND co.site_id IN (${placeholders})`;
+    if (q.status && q.status !== 'all') {
+      where += ' AND co.status = ?';
+      params.push(q.status);
+    }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(co.order_ref) LIKE ? OR LOWER(co.customer_name) LIKE ? OR LOWER(p.sku) LIKE ?)';
+      params.push(s, s, s);
+    }
     const items = db
       .prepare(
         `SELECT co.*, s.code AS site_code, p.sku, p.name AS product_name, pr.code AS project_code
@@ -138,18 +175,49 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
          JOIN sites s ON s.id = co.site_id
          JOIN products p ON p.id = co.product_id
          LEFT JOIN projects pr ON pr.id = co.project_id
-         WHERE co.org_id = ? AND co.site_id IN (${placeholders})
+         ${where}
          ORDER BY co.due_date ASC`
       )
-      .all(ctx.orgId, ...siteIds);
+      .all(...params);
     return { items };
+  });
+
+  app.post('/api/v1/customer-orders', async (req, reply) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'pr:write', 'customer_order');
+    const body = req.body as { siteId: string; projectId?: string; customerName: string; productId: string; qty: number; dueDate: string };
+    assertRecordSiteAccess(db, ctx, ctx.orgId, body.siteId, 'customer_order', 'new');
+    if (!body.customerName?.trim() || !body.productId || !body.dueDate || Number(body.qty) <= 0) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Customer name, SKU, positive quantity, and due date are required.');
+    }
+    const id = crypto.randomUUID();
+    const orderRef = `CO-2026-${Math.floor(100 + Math.random() * 899)}`;
+    db.prepare(
+      `INSERT INTO customer_orders (id, org_id, project_id, site_id, order_ref, customer_name, product_id, qty, due_date, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+    ).run(id, ctx.orgId, body.projectId || null, body.siteId, orderRef, body.customerName.trim(), body.productId, Number(body.qty), body.dueDate, new Date().toISOString());
+    reply.code(201);
+    return { customerOrder: db.prepare('SELECT * FROM customer_orders WHERE id = ?').get(id) };
   });
 
   // Module 05: Purchase Requests, RFQs & Supplier Quotations
   app.get('/api/v1/purchase-requests', async (req) => {
     const ctx = authenticateRequest(db, req);
-    const siteIds = resolveScopedSiteIds(db, ctx, (req.query as Record<string, string>)?.site_id, 'purchase_request');
+    const q = (req.query ?? {}) as { site_id?: string; search?: string; status?: string };
+    const siteIds = resolveScopedSiteIds(db, ctx, q.site_id, 'purchase_request');
     const placeholders = sqlInPlaceholders(siteIds);
+    const params: string[] = [ctx.orgId, ...siteIds];
+    let where = `WHERE pr.org_id = ? AND pr.site_id IN (${placeholders})`;
+    if (q.status && q.status !== 'all') {
+      where += ' AND pr.status = ?';
+      params.push(q.status);
+    }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(pr.pr_number) LIKE ? OR LOWER(p.sku) LIKE ? OR LOWER(pr.reason) LIKE ?)';
+      params.push(s, s, s);
+    }
     const items = db
       .prepare(
         `SELECT pr.*, s.code AS site_code, p.sku, p.name AS product_name, p.unit_cost,
@@ -159,10 +227,10 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
          JOIN products p ON p.id = pr.product_id
          LEFT JOIN projects pj ON pj.id = pr.project_id
          LEFT JOIN users u ON u.id = pr.requested_by
-         WHERE pr.org_id = ? AND pr.site_id IN (${placeholders})
+         ${where}
          ORDER BY pr.created_at DESC`
       )
-      .all(ctx.orgId, ...siteIds);
+      .all(...params);
     return { items };
   });
 
@@ -236,10 +304,39 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
     return { purchaseRequest: db.prepare('SELECT * FROM purchase_requests WHERE id = ?').get(id) };
   });
 
+  app.delete('/api/v1/purchase-requests/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'pr:write', 'purchase_request');
+    const { id } = req.params as { id: string };
+    const pr = db.prepare('SELECT * FROM purchase_requests WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | { id: string; site_id: string; status: string }
+      | undefined;
+    if (!pr) throw new AppError(404, 'NOT_FOUND', 'Purchase request not found.');
+    assertRecordSiteAccess(db, ctx, ctx.orgId, pr.site_id, 'purchase_request', id);
+    if (!['Draft', 'Submitted', 'Rejected'].includes(pr.status)) {
+      throw new AppError(409, 'PR_LOCKED', 'Cannot delete a purchase request that has already been approved or converted.');
+    }
+    db.prepare('DELETE FROM purchase_requests WHERE id = ? AND org_id = ?').run(id, ctx.orgId);
+    return { deleted: true, id };
+  });
+
   app.get('/api/v1/rfqs', async (req) => {
     const ctx = authenticateRequest(db, req);
-    const siteIds = resolveScopedSiteIds(db, ctx, (req.query as Record<string, string>)?.site_id, 'rfq');
+    const q = (req.query ?? {}) as { site_id?: string; search?: string; status?: string };
+    const siteIds = resolveScopedSiteIds(db, ctx, q.site_id, 'rfq');
     const placeholders = sqlInPlaceholders(siteIds);
+    const params: string[] = [ctx.orgId, ...siteIds];
+    let where = `WHERE r.org_id = ? AND r.site_id IN (${placeholders})`;
+    if (q.status && q.status !== 'all') {
+      where += ' AND r.status = ?';
+      params.push(q.status);
+    }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(r.rfq_number) LIKE ? OR LOWER(p.sku) LIKE ? OR LOWER(p.name) LIKE ?)';
+      params.push(s, s, s);
+    }
 
     const rfqs = db
       .prepare(
@@ -247,10 +344,10 @@ export function registerV1ModuleRoutes(app: FastifyInstance, db: DatabaseSync) {
          FROM rfqs r
          JOIN sites s ON s.id = r.site_id
          JOIN products p ON p.id = r.product_id
-         WHERE r.org_id = ? AND r.site_id IN (${placeholders})
+         ${where}
          ORDER BY r.created_at DESC`
       )
-      .all(ctx.orgId, ...siteIds) as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
 
     const quoteStmt = db.prepare(
       `SELECT sq.*, sup.supplier_code, sup.name AS supplier_name, sup.qualification_status, sup.otif_score

@@ -152,7 +152,8 @@ export function DashboardPage({ user }: { user: SessionUser }) {
             {!['government', 'contractor', 'supplier', 'logistics_manager', 'super_admin', 'analyst'].includes(user.role) && 'Operational risk alerts, inventory positions, open orders & human-approved actions.'}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-sm" onClick={loadData}>Refresh</button>
           <Link to="/organizations" className="btn btn-sm">Projects &amp; Orgs</Link>
           <Link to="/warehouses" className="btn btn-sm">Warehouses</Link>
           <Link to="/reports" className="btn btn-sm">Analytics &amp; Exports</Link>
@@ -229,8 +230,8 @@ export function DashboardPage({ user }: { user: SessionUser }) {
                 Critical and High risks sorted first. Select a row to inspect underlying evidence and next actions.
               </p>
             </div>
-            <Link to="/exceptions" className="btn btn-sm">
-              Full Queue ({exceptions.length})
+            <Link to={withSiteParam('/exceptions?status=active')} className="btn btn-sm">
+              Full Queue ({summary?.kpis.openCriticalHigh.totalOpen ?? exceptions.length})
             </Link>
           </div>
 

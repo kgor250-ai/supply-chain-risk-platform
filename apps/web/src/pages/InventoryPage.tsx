@@ -160,6 +160,20 @@ export function InventoryPage({ user }: { user: SessionUser }) {
               <option value="shortage">Below Safety Stock</option>
               <option value="quarantined">Has Quarantined Units</option>
             </select>
+            {(search || availability !== 'all') && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  const next = new URLSearchParams();
+                  if (siteId !== 'all') next.set('site_id', siteId);
+                  setSearchParams(next, { replace: true });
+                }}
+              >
+                Clear
+              </button>
+            )}
+            <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
           </div>
         </div>
 
@@ -257,7 +271,7 @@ export function InventoryPage({ user }: { user: SessionUser }) {
                 <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>Transaction History</div>
                 <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {selected.events.map((ev) => (
-                    <div key={ev.id} style={{ padding: 8, background: '#fff', border: '1px solid var(--border-subtle)', borderRadius: 6, fontSize: 12 }}>
+                    <div key={ev.id} style={{ padding: 8, background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 6, fontSize: 12 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span className="mono" style={{ fontWeight: 600 }}>
                           {ev.bucket} {ev.delta >= 0 ? `+${ev.delta}` : ev.delta}

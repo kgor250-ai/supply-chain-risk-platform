@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { apiRequest, formatInr } from '../api/client';
+import { apiRequest, formatInr, type SessionUser } from '../api/client';
 import { ErrorBanner, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
 
-export function SupplierDetailPage() {
+export function SupplierDetailPage({ user }: { user: SessionUser }) {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<{
     supplier: Record<string, unknown>;
@@ -12,9 +12,11 @@ export function SupplierDetailPage() {
     openLines: Array<Record<string, unknown>>;
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
 
-  useEffect(() => {
+  const load = () => {
     if (!id) return;
     setLoading(true);
     apiRequest<{
@@ -25,7 +27,31 @@ export function SupplierDetailPage() {
       .then(setData)
       .catch(setError)
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  const recalc = async () => {
+    if (!id) return;
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      const res = await apiRequest<{ sampleSize: number }>(`/suppliers/${id}/recalculate`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setMsg(`Scorecard recalculated from ${res.sampleSize} completed PO line(s).`);
+      load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   if (loading) return <LoadingState />;
   if (!data) return <ErrorBanner error={error} />;
@@ -34,6 +60,8 @@ export function SupplierDetailPage() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Link to="/suppliers" style={{ fontSize: 12.5 }}>← Back to Suppliers</Link>
+      <ErrorBanner error={error} />
+      {msg && <div className="banner banner-ok">{msg}</div>}
 
       <section className="card">
         <div className="card-header">
@@ -44,8 +72,15 @@ export function SupplierDetailPage() {
             </div>
             <h1 style={{ margin: 0, fontSize: 20 }}>{String(sup.name)}</h1>
           </div>
-          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            Period: {String(sup.scorecard_period)} · Sample Size: {String(sup.sample_size)}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Period: {String(sup.scorecard_period)} · Sample Size: {String(sup.sample_size)}
+            </span>
+            {user.capabilities.includes('suppliers:write') && (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={recalc}>
+                {busy ? 'Recalculating...' : 'Recalculate Scorecard'}
+              </button>
+            )}
           </div>
         </div>
 

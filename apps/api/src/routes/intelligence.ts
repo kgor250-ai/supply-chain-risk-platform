@@ -23,7 +23,7 @@ import {
   type ImportEntityType,
 } from '../domain/imports.js';
 import { enqueueOutboxJob, getJobStatus, processPendingJobs, processPendingJobsAsync, retryFailedJob } from '../domain/jobs.js';
-import { listNotifications, markNotificationRead } from '../domain/notifications.js';
+import { listNotifications, markAllNotificationsRead, markNotificationRead } from '../domain/notifications.js';
 import { buildScopedReport, type ReportType } from '../domain/reports.js';
 import { AppError } from '../domain/types.js';
 
@@ -252,6 +252,13 @@ export function registerIntelligenceRoutes(app: FastifyInstance, db: DatabaseSyn
     return { ok: true };
   });
 
+  app.post('/api/v1/notifications/read-all', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    const updated = markAllNotificationsRead(db, ctx);
+    return { ok: true, updated };
+  });
+
   // Read-Only Assistant
   app.get('/api/v1/assistant/supported-queries', async (req) => {
     authenticateRequest(db, req);
@@ -276,8 +283,10 @@ export function registerIntelligenceRoutes(app: FastifyInstance, db: DatabaseSyn
 
     const memberships = db
       .prepare(
-        `SELECT u.id AS user_id, u.email, u.display_name, m.id AS membership_id, m.role, m.can_approve,
-                m.approval_limit_inr, m.status, GROUP_CONCAT(s.code, ', ') AS site_codes
+        `SELECT u.id AS user_id, u.email, u.display_name, u.phone, u.company_name, u.is_demo,
+                m.id AS membership_id, m.role, m.can_approve, m.approval_limit_inr, m.status,
+                GROUP_CONCAT(s.code, ', ') AS site_codes,
+                GROUP_CONCAT(s.id, ',') AS site_ids
          FROM users u
          JOIN memberships m ON m.user_id = u.id
          LEFT JOIN site_grants sg ON sg.membership_id = m.id

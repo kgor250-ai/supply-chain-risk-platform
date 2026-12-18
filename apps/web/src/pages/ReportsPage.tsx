@@ -25,6 +25,7 @@ type ReportType =
 export function ReportsPage() {
   const [searchParams] = useSearchParams();
   const [reportType, setReportType] = useState<ReportType>('exceptions');
+  const [severityFilter, setSeverityFilter] = useState('all');
   const [report, setReport] = useState<ReportPayload | null>(null);
   const [exportJob, setExportJob] = useState<{ id: string; status: string; result?: { downloadUrl: string; fileName: string; rowCount: number; format?: string } } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -39,6 +40,7 @@ export function ReportsPage() {
     setError(null);
     try {
       const qs = new URLSearchParams({ site_id: siteId, from, to });
+      if (reportType === 'exceptions' && severityFilter !== 'all') qs.set('severity', severityFilter);
       const res = await apiRequest<ReportPayload>(`/reports/${reportType}?${qs.toString()}`);
       setReport(res);
     } catch (err) {
@@ -51,7 +53,7 @@ export function ReportsPage() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reportType, siteId, from, to]);
+  }, [reportType, severityFilter, siteId, from, to]);
 
   const handleExport = async (format: 'csv' | 'xlsx' | 'pdf') => {
     setError(null);
@@ -60,7 +62,14 @@ export function ReportsPage() {
         '/reports/exports',
         {
           method: 'POST',
-          body: JSON.stringify({ reportType, format, siteId, from, to }),
+          body: JSON.stringify({
+            reportType,
+            format,
+            siteId,
+            severity: reportType === 'exceptions' && severityFilter !== 'all' ? severityFilter : undefined,
+            from,
+            to,
+          }),
         }
       );
       setExportJob(res);
@@ -92,6 +101,17 @@ export function ReportsPage() {
               <option value="demand_supply">Demand &amp; Supply Gap Report</option>
               <option value="project_performance">Organization &amp; Project Report</option>
             </select>
+            {reportType === 'exceptions' && (
+              <select className="select select-sm" value={severityFilter} onChange={(e) => setSeverityFilter(e.target.value)} aria-label="Report severity filter">
+                <option value="all">All Severities</option>
+                <option value="Critical,High">Critical &amp; High</option>
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            )}
+            <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => handleExport('xlsx')}>
               Export Excel (.xlsx)
             </button>

@@ -143,9 +143,9 @@ export function seedDatabase(db: DatabaseSync): { seeded: boolean; summary: Reco
 
     for (const u of users) {
       db.prepare(
-        `INSERT INTO users (id, email, display_name, password_hash, identity_subject, active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
-      ).run(u.id, u.email, u.name, pwHash, `local:${u.email}`, now, now);
+        `INSERT INTO users (id, email, display_name, password_hash, identity_subject, active, is_demo, phone, department, company_name, address, city, state, pin_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 1, '+91-80-41102200', ?, 'Apex Precision Components', 'Plot 42, Peenya Industrial Area Phase II', 'Bengaluru', 'Karnataka', '560058', ?, ?)`
+      ).run(u.id, u.email, u.name, pwHash, `local:${u.email}`, u.role.replace(/_/g, ' '), now, now);
 
       const memId = `mem-${u.id}`;
       db.prepare(
@@ -507,6 +507,14 @@ export function seedDatabase(db: DatabaseSync): { seeded: boolean; summary: Reco
     userId: 'user-planner',
     email: 'planner@apex-pilot.local',
     displayName: 'Meera Iyer (Supply Planner)',
+    phone: '+91-80-41102200',
+    department: 'Planning',
+    companyName: 'Apex Precision Components',
+    address: 'Plot 42, Peenya Industrial Area Phase II',
+    city: 'Bengaluru',
+    state: 'Karnataka',
+    pinCode: '560058',
+    isDemo: true,
     orgId,
     orgName: 'Apex Precision Components',
     orgSlug: 'apex-pilot',

@@ -16,6 +16,9 @@ import { AppError } from '../domain/types.js';
 
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_REGEX = /^[+0-9\-\s()]{7,20}$/;
+
 function checkLoginRateLimit(key: string): void {
   const now = Date.now();
   const entry = loginAttempts.get(key);
@@ -42,7 +45,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
          JOIN memberships m ON m.user_id = u.id
          LEFT JOIN site_grants sg ON sg.membership_id = m.id
          LEFT JOIN sites s ON s.id = sg.site_id
-         WHERE u.active = 1 AND m.status = 'ACTIVE'
+         WHERE u.active = 1 AND m.status = 'ACTIVE' AND u.is_demo = 1
          GROUP BY u.id
          ORDER BY
            CASE m.role
@@ -178,15 +181,44 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       role?: string;
       phone?: string;
       department?: string;
+      companyName?: string;
+      address?: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
     };
-    const email = body.email?.trim().toLowerCase();
-    const displayName = body.displayName?.trim();
+    const email = body.email?.trim().toLowerCase() ?? '';
+    const displayName = body.displayName?.trim() ?? '';
     const password = body.password ?? '';
-    const role = body.role ?? 'contractor';
+    const role = (body.role ?? 'contractor').trim();
+    const phone = body.phone?.trim() ?? '';
+    const department = body.department?.trim() ?? '';
+    const companyName = body.companyName?.trim() ?? '';
+    const address = body.address?.trim() ?? '';
+    const city = body.city?.trim() ?? '';
+    const state = body.state?.trim() ?? '';
+    const pinCode = body.pinCode?.trim() ?? '';
 
-    if (!email || !displayName || password.length < 8) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'Email, display name, and password (min 8 chars) are required.');
+    const fieldErrors: Record<string, string> = {};
+    if (!displayName || displayName.length < 2) {
+      fieldErrors.displayName = 'Full name must be at least 2 characters.';
     }
+    if (!email || !EMAIL_REGEX.test(email)) {
+      fieldErrors.email = 'Enter a valid email address.';
+    }
+    if (password.length < 8) {
+      fieldErrors.password = 'Password must be at least 8 characters.';
+    }
+    if (phone && !PHONE_REGEX.test(phone)) {
+      fieldErrors.phone = 'Enter a valid phone number (7-20 digits/symbols).';
+    }
+    if (pinCode && !/^[0-9]{4,10}$/.test(pinCode)) {
+      fieldErrors.pinCode = 'PIN / postal code must be 4-10 digits.';
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new AppError(422, 'VALIDATION_ERROR', Object.values(fieldErrors)[0], fieldErrors);
+    }
+
     const allowedSelfRoles = ['contractor', 'supplier', 'logistics_manager', 'analyst', 'government'];
     if (!allowedSelfRoles.includes(role)) {
       throw new AppError(422, 'INVALID_ROLE', 'Selected role cannot be self-registered.');
@@ -203,11 +235,14 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
     const userId = crypto.randomUUID();
     const memId = crypto.randomUUID();
     const orgId = 'org-apex-pilot';
+    let linkedSupplierId: string | null = null;
 
     withTransaction(db, () => {
       db.prepare(
-        `INSERT INTO users (id, email, display_name, password_hash, identity_subject, active, email_verified, verification_token, phone, department, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`
+        `INSERT INTO users (
+          id, email, display_name, password_hash, identity_subject, active, email_verified,
+          verification_token, phone, department, company_name, address, city, state, pin_code, is_demo, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
       ).run(
         userId,
         email,
@@ -215,16 +250,31 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
         hashPassword(password),
         `local:${email}`,
         verificationToken,
-        body.phone ?? null,
-        body.department ?? null,
+        phone || null,
+        department || null,
+        companyName || null,
+        address || null,
+        city || null,
+        state || null,
+        pinCode || null,
         now,
         now
       );
 
+      if (role === 'supplier') {
+        linkedSupplierId = `sup-reg-${userId.slice(0, 8)}`;
+        const supCode = `SUP-${userId.slice(0, 5).toUpperCase()}`;
+        db.prepare(
+          `INSERT INTO suppliers (
+            id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week, scorecard_period, active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'PENDING_AUDIT', 7, 100, 'Newly registered supplier (pending audit)', 1, ?, ?)`
+        ).run(linkedSupplierId, orgId, supCode, companyName || `${displayName} Supplies`, now, now);
+      }
+
       db.prepare(
-        `INSERT INTO memberships (id, org_id, user_id, role, can_approve, approval_limit_inr, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)`
-      ).run(memId, orgId, userId, role, needsAdminApproval ? 'PENDING_APPROVAL' : 'ACTIVE', now, now);
+        `INSERT INTO memberships (id, org_id, user_id, role, can_approve, approval_limit_inr, status, supplier_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`
+      ).run(memId, orgId, userId, role, needsAdminApproval ? 'PENDING_APPROVAL' : 'ACTIVE', linkedSupplierId, now, now);
 
       db.prepare(
         `INSERT INTO site_grants (id, org_id, membership_id, site_id, created_at) VALUES (?, ?, ?, 'site-blr-01', ?)`
@@ -237,7 +287,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
         entityType: 'user',
         entityId: userId,
         outcome: 'SUCCESS',
-        details: { role, needsAdminApproval },
+        details: { role, needsAdminApproval, companyName: companyName || null },
       });
     });
 
@@ -245,11 +295,20 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
     return {
       userId,
       email,
+      displayName,
+      role,
+      phone: phone || null,
+      department: department || null,
+      companyName: companyName || null,
+      address: address || null,
+      city: city || null,
+      state: state || null,
+      pinCode: pinCode || null,
       status: needsAdminApproval ? 'PENDING_APPROVAL' : 'ACTIVE',
       verificationToken,
       message: needsAdminApproval
         ? 'Account registered and queued for Super Admin approval.'
-        : 'Account registered. Verify email using the local verification token or sign in directly.',
+        : 'Account registered. You can verify your email using the token or sign in directly.',
     };
   });
 
@@ -285,7 +344,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       expires,
       now.toISOString()
     );
-    return { ok: true, resetToken: config.nodeEnv !== 'production' ? token : undefined, message: 'Password reset token issued.' };
+    return { ok: true, resetToken: config.enableDemoLogin ? token : undefined, message: 'Password reset token issued.' };
   });
 
   app.post('/api/v1/auth/reset-password', async (req) => {
@@ -342,26 +401,98 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       displayName?: string;
       phone?: string;
       department?: string;
+      companyName?: string;
+      address?: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
       mfaEnabled?: boolean;
     };
+
+    const nextDisplayName = body.displayName !== undefined ? body.displayName.trim() : ctx.displayName;
+    if (!nextDisplayName || nextDisplayName.length < 2) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Display name must be at least 2 characters.', {
+        displayName: 'Display name must be at least 2 characters.',
+      });
+    }
+    const nextPhone = body.phone !== undefined ? (body.phone.trim() || null) : ctx.phone;
+    if (nextPhone && !PHONE_REGEX.test(nextPhone)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Enter a valid phone number (7-20 digits/symbols).', {
+        phone: 'Invalid phone format.',
+      });
+    }
+    const nextPin = body.pinCode !== undefined ? (body.pinCode.trim() || null) : ctx.pinCode;
+    if (nextPin && !/^[0-9]{4,10}$/.test(nextPin)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'PIN / postal code must be 4-10 digits.', {
+        pinCode: 'PIN code must be 4-10 digits.',
+      });
+    }
+
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE users
-       SET display_name = COALESCE(?, display_name),
-           phone = COALESCE(?, phone),
-           department = COALESCE(?, department),
-           mfa_enabled = COALESCE(?, mfa_enabled),
+       SET display_name = ?,
+           phone = ?,
+           department = ?,
+           company_name = ?,
+           address = ?,
+           city = ?,
+           state = ?,
+           pin_code = ?,
+           mfa_enabled = ?,
            updated_at = ?
        WHERE id = ?`
     ).run(
-      body.displayName?.trim() || null,
-      body.phone?.trim() || null,
-      body.department?.trim() || null,
-      body.mfaEnabled !== undefined ? (body.mfaEnabled ? 1 : 0) : null,
+      nextDisplayName,
+      nextPhone,
+      body.department !== undefined ? (body.department.trim() || null) : ctx.department,
+      body.companyName !== undefined ? (body.companyName.trim() || null) : ctx.companyName,
+      body.address !== undefined ? (body.address.trim() || null) : ctx.address,
+      body.city !== undefined ? (body.city.trim() || null) : ctx.city,
+      body.state !== undefined ? (body.state.trim() || null) : ctx.state,
+      nextPin,
+      body.mfaEnabled !== undefined ? (body.mfaEnabled ? 1 : 0) : ctx.mfaEnabled ? 1 : 0,
       now,
       ctx.userId
     );
+    recordAuditEvent(db, {
+      orgId: ctx.orgId,
+      actorId: ctx.userId,
+      action: 'PROFILE_UPDATED',
+      entityType: 'user',
+      entityId: ctx.userId,
+      outcome: 'SUCCESS',
+    });
     return { user: loadSessionContext(db, ctx.userId, ctx.orgId, ctx.csrfToken) };
+  });
+
+  app.post('/api/v1/auth/change-password', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    const body = (req.body ?? {}) as { currentPassword?: string; newPassword?: string };
+    if (!body.currentPassword || !body.newPassword || body.newPassword.length < 8) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Current password and new password (min 8 chars) are required.');
+    }
+    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(ctx.userId) as
+      | { password_hash: string }
+      | undefined;
+    if (!row || !verifyPassword(body.currentPassword, row.password_hash)) {
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.');
+    }
+    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      hashPassword(body.newPassword),
+      new Date().toISOString(),
+      ctx.userId
+    );
+    recordAuditEvent(db, {
+      orgId: ctx.orgId,
+      actorId: ctx.userId,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'user',
+      entityId: ctx.userId,
+      outcome: 'SUCCESS',
+    });
+    return { ok: true, message: 'Password updated successfully.' };
   });
 
   app.get('/api/v1/auth/login-history', async (req) => {
@@ -397,6 +528,63 @@ export function registerAuthRoutes(app: FastifyInstance, db: DatabaseSync) {
       entityId: id,
       outcome: 'SUCCESS',
     });
+    return { ok: true };
+  });
+
+  app.patch('/api/v1/admin/users/:id/membership', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'admin:manage', 'user');
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      role?: string;
+      canApprove?: boolean;
+      approvalLimitInr?: number;
+      siteIds?: string[];
+    };
+    const mem = db
+      .prepare('SELECT * FROM memberships WHERE user_id = ? AND org_id = ?')
+      .get(id, ctx.orgId) as { id: string; role: string; can_approve: number; approval_limit_inr: number } | undefined;
+    if (!mem) throw new AppError(404, 'NOT_FOUND', 'Membership not found.');
+
+    const now = new Date().toISOString();
+    withTransaction(db, () => {
+      db.prepare(
+        `UPDATE memberships
+         SET role = ?, can_approve = ?, approval_limit_inr = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        body.role ?? mem.role,
+        body.canApprove !== undefined ? (body.canApprove ? 1 : 0) : mem.can_approve,
+        body.approvalLimitInr !== undefined ? Number(body.approvalLimitInr) : mem.approval_limit_inr,
+        now,
+        mem.id
+      );
+
+      if (Array.isArray(body.siteIds) && body.siteIds.length > 0) {
+        db.prepare('DELETE FROM site_grants WHERE membership_id = ? AND org_id = ?').run(mem.id, ctx.orgId);
+        for (const siteId of body.siteIds) {
+          db.prepare('INSERT OR IGNORE INTO site_grants (id, org_id, membership_id, site_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
+            crypto.randomUUID(),
+            ctx.orgId,
+            mem.id,
+            siteId,
+            now
+          );
+        }
+      }
+
+      recordAuditEvent(db, {
+        orgId: ctx.orgId,
+        actorId: ctx.userId,
+        action: 'MEMBERSHIP_UPDATED',
+        entityType: 'user',
+        entityId: id,
+        outcome: 'SUCCESS',
+        details: body as Record<string, unknown>,
+      });
+    });
+
     return { ok: true };
   });
 

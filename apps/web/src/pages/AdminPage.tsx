@@ -23,6 +23,11 @@ export function AdminPage() {
   const [dwellHours, setDwellHours] = useState(48);
   const [staleHours, setStaleHours] = useState(24);
   const [loading, setLoading] = useState(true);
+  const [userSearch, setUserSearch] = useState('');
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [editRole, setEditRole] = useState('contractor');
+  const [editLimit, setEditLimit] = useState(0);
+  const [editCanApprove, setEditCanApprove] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -90,6 +95,28 @@ export function AdminPage() {
     }
   };
 
+  const saveMembership = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUserId) return;
+    setError(null);
+    setMsg(null);
+    try {
+      await apiRequest(`/admin/users/${editingUserId}/membership`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          role: editRole,
+          canApprove: editCanApprove,
+          approvalLimitInr: Number(editLimit),
+        }),
+      });
+      setEditingUserId(null);
+      setMsg('User role & approval authority updated.');
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  };
+
   if (loading && !data) return <LoadingState />;
   if (!data) return <ErrorBanner error={error} onRetry={load} />;
 
@@ -100,7 +127,44 @@ export function AdminPage() {
 
       <div className="two-col">
         <section className="card">
-          <h2 className="card-title" style={{ marginBottom: 10 }}>Organization Memberships &amp; Site Grants</h2>
+          <div className="card-header">
+            <h2 className="card-title">Organization Memberships &amp; Site Grants</h2>
+            <div className="filter-row">
+              <input className="input input-sm" placeholder="Search users..." value={userSearch} onChange={(e) => setUserSearch(e.target.value)} />
+              <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
+            </div>
+          </div>
+          {editingUserId && (
+            <form onSubmit={saveMembership} className="card" style={{ background: 'var(--bg-canvas)', marginBottom: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'end' }}>
+              <div className="field">
+                <label>Role</label>
+                <select className="select select-sm" value={editRole} onChange={(e) => setEditRole(e.target.value)}>
+                  <option value="super_admin">super_admin</option>
+                  <option value="platform_admin">platform_admin</option>
+                  <option value="government">government</option>
+                  <option value="contractor">contractor</option>
+                  <option value="supplier">supplier</option>
+                  <option value="logistics_manager">logistics_manager</option>
+                  <option value="operations_approver">operations_approver</option>
+                  <option value="buyer">buyer</option>
+                  <option value="planner">planner</option>
+                  <option value="warehouse_operator">warehouse_operator</option>
+                  <option value="logistics_coordinator">logistics_coordinator</option>
+                  <option value="analyst">analyst</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Approval Limit (INR)</label>
+                <input type="number" min={0} className="input input-sm" value={editLimit} onChange={(e) => setEditLimit(Number(e.target.value))} />
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+                <input type="checkbox" checked={editCanApprove} onChange={(e) => setEditCanApprove(e.target.checked)} />
+                Can Approve
+              </label>
+              <button type="submit" className="btn btn-primary btn-sm">Save</button>
+              <button type="button" className="btn btn-sm" onClick={() => setEditingUserId(null)}>Cancel</button>
+            </form>
+          )}
           <div className="table-wrap" style={{ maxHeight: 320 }}>
             <table className="data-table">
               <thead>
@@ -114,7 +178,9 @@ export function AdminPage() {
                 </tr>
               </thead>
               <tbody>
-                {data.memberships.map((m) => (
+                {data.memberships
+                  .filter((m) => !userSearch.trim() || `${m.display_name} ${m.email} ${m.role}`.toLowerCase().includes(userSearch.trim().toLowerCase()))
+                  .map((m) => (
                   <tr key={String(m.user_id)}>
                     <td>
                       <div style={{ fontWeight: 600 }}>{String(m.display_name)}</div>
@@ -124,12 +190,24 @@ export function AdminPage() {
                     <td className="mono">{String(m.site_codes ?? '—')}</td>
                     <td><StatusBadge status={String(m.status)} /></td>
                     <td className="num">{m.can_approve ? formatInr(Number(m.approval_limit_inr)) : 'No approver grant'}</td>
-                    <td>
+                    <td style={{ display: 'flex', gap: 4 }}>
                       {String(m.status) !== 'ACTIVE' ? (
                         <button type="button" className="btn btn-primary btn-sm" onClick={() => setUserStatus(String(m.user_id), 'ACTIVE')}>Approve</button>
                       ) : (
                         <button type="button" className="btn btn-sm" onClick={() => setUserStatus(String(m.user_id), 'SUSPENDED')}>Suspend</button>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setEditingUserId(String(m.user_id));
+                          setEditRole(String(m.role));
+                          setEditCanApprove(Boolean(m.can_approve));
+                          setEditLimit(Number(m.approval_limit_inr ?? 0));
+                        }}
+                      >
+                        Edit
+                      </button>
                     </td>
                   </tr>
                 ))}

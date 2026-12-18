@@ -89,11 +89,11 @@ function AuthenticatedApp({
         <Route path="/approvals" element={<ApprovalsPage user={user} />} />
         <Route path="/procurement" element={<ProcurementPage user={user} />} />
         <Route path="/procurement/:id" element={<PurchaseOrderDetailPage user={user} />} />
-        <Route path="/suppliers" element={<SuppliersPage />} />
-        <Route path="/suppliers/:id" element={<SupplierDetailPage />} />
+        <Route path="/suppliers" element={<SuppliersPage user={user} />} />
+        <Route path="/suppliers/:id" element={<SupplierDetailPage user={user} />} />
         <Route path="/inventory" element={<InventoryPage user={user} />} />
         <Route path="/warehouses" element={<WarehousesPage user={user} />} />
-        <Route path="/shipments" element={<ShipmentsPage />} />
+        <Route path="/shipments" element={<ShipmentsPage user={user} />} />
         <Route path="/shipments/:id" element={<ShipmentDetailPage user={user} />} />
         <Route path="/planning" element={<PlanningPage user={user} />} />
         <Route path="/imports" element={<ImportsPage user={user} />} />

@@ -95,6 +95,11 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
   const [quotePrice, setQuotePrice] = useState(2450);
   const [quoteLead, setQuoteLead] = useState(5);
 
+  const [prSearch, setPrSearch] = useState('');
+  const [prStatus, setPrStatus] = useState('all');
+  const [rfqSearch, setRfqSearch] = useState('');
+  const [sortBy, setSortBy] = useState<'ordered' | 'due' | 'value'>('ordered');
+
   const siteId = searchParams.get('site_id') ?? 'all';
   const status = searchParams.get('status') ?? 'all';
   const overdue = searchParams.get('overdue') === 'true';
@@ -132,11 +137,17 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
         qs.set('to', to);
       }
       if (search.trim()) qs.set('search', search.trim());
-      const siteQs = siteId !== 'all' ? `?site_id=${encodeURIComponent(siteId)}` : '';
+      const prQs = new URLSearchParams();
+      if (siteId !== 'all') prQs.set('site_id', siteId);
+      if (prStatus !== 'all') prQs.set('status', prStatus);
+      if (prSearch.trim()) prQs.set('search', prSearch.trim());
+      const rfqQs = new URLSearchParams();
+      if (siteId !== 'all') rfqQs.set('site_id', siteId);
+      if (rfqSearch.trim()) rfqQs.set('search', rfqSearch.trim());
       const [poRes, prRes, rfqRes] = await Promise.all([
         apiRequest<{ items: PoItem[] }>(`/purchase-orders?${qs.toString()}`),
-        apiRequest<{ items: PurchaseRequestItem[] }>(`/purchase-requests${siteQs}`),
-        apiRequest<{ items: RfqItem[] }>(`/rfqs${siteQs}`),
+        apiRequest<{ items: PurchaseRequestItem[] }>(`/purchase-requests?${prQs.toString()}`),
+        apiRequest<{ items: RfqItem[] }>(`/rfqs?${rfqQs.toString()}`),
       ]);
       setItems(poRes.items);
       setPrs(prRes.items);
@@ -152,7 +163,7 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [siteId, status, overdue, otif, from, to, search]);
+  }, [siteId, status, overdue, otif, from, to, search, prSearch, prStatus, rfqSearch]);
 
   const submitCreatePo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -235,6 +246,18 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
     }
   };
 
+  const deletePr = async (prId: string) => {
+    setError(null);
+    setMsg(null);
+    try {
+      await apiRequest(`/purchase-requests/${prId}`, { method: 'DELETE' });
+      setMsg('Purchase request deleted.');
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  };
+
   const awardQuotation = async (rfqId: string, quotationId: string) => {
     setError(null);
     setMsg(null);
@@ -291,18 +314,21 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
               INR default currency with automatic subtotal, 18% GST calculation, and full PR → RFQ → PO → GRN traceability.
             </p>
           </div>
-          {user.capabilities.includes('po:write') && tab === 'pos' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setCreateOpen(true);
-                loadMasterDropdowns();
-              }}
-            >
-              + Draft Purchase Order
-            </button>
-          )}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-sm" onClick={load}>Refresh</button>
+              {user.capabilities.includes('po:write') && tab === 'pos' && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setCreateOpen(true);
+                    loadMasterDropdowns();
+                  }}
+                >
+                  + Draft Purchase Order
+                </button>
+              )}
+            </div>
         </div>
 
         {tab === 'pos' && (
@@ -338,6 +364,11 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
                 <option value="Received">Received</option>
                 <option value="Cancelled">Cancelled</option>
               </select>
+              <select className="select select-sm" value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)} aria-label="Sort purchase orders">
+                <option value="ordered">Sort: Latest PO</option>
+                <option value="due">Sort: Earliest Due</option>
+                <option value="value">Sort: Highest Value</option>
+              </select>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}>
                 <input
                   type="checkbox"
@@ -364,6 +395,19 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
                 />
                 OTIF Eligible ({from}..{to})
               </label>
+              {(status !== 'all' || overdue || otif || search) && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    const next = new URLSearchParams();
+                    if (siteId !== 'all') next.set('site_id', siteId);
+                    setSearchParams(next, { replace: true });
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
             </div>
 
             {loading ? (
@@ -387,7 +431,11 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {items.map((po) => {
+                    {[...items].sort((a, b) => {
+                      if (sortBy === 'due') return (a.lines[0]?.due_date ?? '').localeCompare(b.lines[0]?.due_date ?? '');
+                      if (sortBy === 'value') return (b.total_amount || b.totalValue) - (a.total_amount || a.totalValue);
+                      return 0;
+                    }).map((po) => {
                       const firstLine = po.lines[0];
                       return (
                         <tr key={po.id}>
@@ -418,6 +466,20 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
 
         {tab === 'prs' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="filter-row">
+              <input className="input input-sm" placeholder="Search PR#, SKU, reason..." value={prSearch} onChange={(e) => setPrSearch(e.target.value)} />
+              <select className="select select-sm" value={prStatus} onChange={(e) => setPrStatus(e.target.value)}>
+                <option value="all">All PR Statuses</option>
+                <option value="Submitted">Submitted</option>
+                <option value="Approved">Approved</option>
+                <option value="Rejected">Rejected</option>
+                <option value="Converted to RFQ">Converted to RFQ</option>
+                <option value="Converted to PO">Converted to PO</option>
+              </select>
+              {(prSearch || prStatus !== 'all') && (
+                <button type="button" className="btn btn-sm" onClick={() => { setPrSearch(''); setPrStatus('all'); }}>Clear</button>
+              )}
+            </div>
             {user.capabilities.includes('pr:write') && (
               <form onSubmit={submitPr} className="card" style={{ background: 'var(--bg-canvas)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, alignItems: 'end' }}>
                 <div className="field">
@@ -453,12 +515,18 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
                       <td className="mono">{pr.needed_by}</td>
                       <td className="num">{formatInr(pr.estimated_cost_inr)}</td>
                       <td><StatusBadge status={pr.status} /></td>
-                      <td style={{ display: 'flex', gap: 6 }}>
+                      <td style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {pr.status === 'Submitted' && user.capabilities.includes('po:approve') && (
-                          <button type="button" className="btn btn-primary btn-sm" onClick={() => transitionPr(pr.id, 'approve')}>Approve</button>
+                          <>
+                            <button type="button" className="btn btn-primary btn-sm" onClick={() => transitionPr(pr.id, 'approve')}>Approve</button>
+                            <button type="button" className="btn btn-danger btn-sm" onClick={() => transitionPr(pr.id, 'reject')}>Reject</button>
+                          </>
                         )}
                         {['Submitted', 'Approved'].includes(pr.status) && user.capabilities.includes('rfq:write') && (
                           <button type="button" className="btn btn-sm" onClick={() => transitionPr(pr.id, 'convert_rfq')}>Convert to RFQ</button>
+                        )}
+                        {['Draft', 'Submitted', 'Rejected'].includes(pr.status) && user.capabilities.includes('pr:write') && (
+                          <button type="button" className="btn btn-danger btn-sm" onClick={() => deletePr(pr.id)}>Delete</button>
                         )}
                       </td>
                     </tr>
@@ -471,6 +539,10 @@ export function ProcurementPage({ user }: { user: SessionUser }) {
 
         {tab === 'rfqs' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="filter-row">
+              <input className="input input-sm" placeholder="Search RFQ# or SKU..." value={rfqSearch} onChange={(e) => setRfqSearch(e.target.value)} />
+              {rfqSearch && <button type="button" className="btn btn-sm" onClick={() => setRfqSearch('')}>Clear</button>}
+            </div>
             {(user.capabilities.includes('quotation:submit') || user.capabilities.includes('rfq:write')) && rfqs.length > 0 && (
               <form onSubmit={submitQuotation} className="card" style={{ background: 'var(--bg-canvas)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, alignItems: 'end' }}>
                 <div className="field">

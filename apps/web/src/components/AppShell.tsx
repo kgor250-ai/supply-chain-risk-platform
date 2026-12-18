@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
@@ -8,6 +8,7 @@ import {
   Boxes,
   Building2,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
@@ -18,10 +19,13 @@ import {
   LogOut,
   Menu,
   Moon,
+  RefreshCw,
   Search,
+  Settings,
   ShieldCheck,
   Sun,
   Truck,
+  User,
   UserCog,
   Warehouse,
   X,
@@ -54,6 +58,15 @@ interface AssistantResponse {
   supportedQueries?: Array<{ intent: string; prompt: string }>;
 }
 
+interface SearchHit {
+  id: string;
+  module: string;
+  title: string;
+  subtitle: string;
+  status: string;
+  path: string;
+}
+
 const NAV_ITEMS = [
   { to: '/dashboard', label: 'Control Tower', icon: Activity },
   { to: '/organizations', label: 'Orgs & Projects', icon: Building2 },
@@ -76,6 +89,13 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [globalSearch, setGlobalSearch] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const profileBoxRef = useRef<HTMLDivElement | null>(null);
+  const notifBoxRef = useRef<HTMLDivElement | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastLiveEvent, setLastLiveEvent] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -102,7 +122,55 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
 
   useEffect(() => {
     setMobileOpen(false);
+    setSearchOpen(false);
+    setProfileMenuOpen(false);
   }, [location.pathname]);
+
+  useEffect(() => {
+    const onDocClick = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (searchBoxRef.current && !searchBoxRef.current.contains(target)) setSearchOpen(false);
+      if (profileBoxRef.current && !profileBoxRef.current.contains(target)) setProfileMenuOpen(false);
+      if (notifBoxRef.current && !notifBoxRef.current.contains(target)) setNotifOpen(false);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setSearchOpen(false);
+        setProfileMenuOpen(false);
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    const q = globalSearch.trim();
+    if (!q) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+    setSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      const qs = new URLSearchParams({ q });
+      if (selectedSite !== 'all') qs.set('site_id', selectedSite);
+      apiRequest<{ items: SearchHit[] }>(`/search?${qs.toString()}`)
+        .then((res) => {
+          setSearchResults(res.items);
+          setSearchOpen(true);
+        })
+        .catch(() => {
+          setSearchResults([]);
+        })
+        .finally(() => setSearchLoading(false));
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [globalSearch, selectedSite]);
 
   useEffect(() => {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -122,13 +190,18 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
     return () => ws.close();
   }, []);
 
+  const refreshNotifications = async () => {
+    try {
+      const res = await apiRequest<{ items: NotificationItem[]; unreadCount: number }>('/notifications');
+      setNotifs(res.items);
+      setUnreadCount(res.unreadCount);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
-    apiRequest<{ items: NotificationItem[]; unreadCount: number }>('/notifications')
-      .then((res) => {
-        setNotifs(res.items);
-        setUnreadCount(res.unreadCount);
-      })
-      .catch(() => {});
+    refreshNotifications();
   }, [location.pathname]);
 
   useEffect(() => {
@@ -157,6 +230,13 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
     navigate(linkPath);
   };
 
+  const handleMarkAllRead = async () => {
+    await apiRequest('/notifications/read-all', { method: 'POST', body: JSON.stringify({}) }).catch(() => {});
+    const now = new Date().toISOString();
+    setNotifs((prev) => prev.map((n) => ({ ...n, read_at: n.read_at ?? now })));
+    setUnreadCount(0);
+  };
+
   const runAssistant = async (qText?: string) => {
     const q = (qText ?? assistantInput).trim();
     if (!q) return;
@@ -173,13 +253,27 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
     }
   };
 
-  const submitGlobalSearch = (e: React.FormEvent) => {
+  const submitGlobalSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     const q = globalSearch.trim();
     if (!q) return;
-    if (q.toUpperCase().startsWith('PO')) navigate(`/procurement?search=${encodeURIComponent(q)}`);
-    else if (q.toUpperCase().startsWith('SKU')) navigate(`/inventory?search=${encodeURIComponent(q)}`);
-    else navigate(`/exceptions?search=${encodeURIComponent(q)}`);
+    if (searchResults.length > 0) {
+      navigate(searchResults[0].path);
+      setSearchOpen(false);
+      return;
+    }
+    setSearchLoading(true);
+    try {
+      const qs = new URLSearchParams({ q });
+      if (selectedSite !== 'all') qs.set('site_id', selectedSite);
+      const res = await apiRequest<{ items: SearchHit[] }>(`/search?${qs.toString()}`);
+      setSearchResults(res.items);
+      setSearchOpen(true);
+    } catch {
+      setSearchOpen(true);
+    } finally {
+      setSearchLoading(false);
+    }
   };
 
   const siteSuffix = searchParams.toString() ? `?${searchParams.toString()}` : '';
@@ -262,19 +356,111 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
           </div>
 
           <div className="top-bar-right">
-            <form onSubmit={submitGlobalSearch} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <input
-                className="input input-sm"
-                style={{ width: 170 }}
-                placeholder="Search PO, SKU, risk..."
-                aria-label="Global search"
-                value={globalSearch}
-                onChange={(e) => setGlobalSearch(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm" aria-label="Search">
-                <Search size={14} />
-              </button>
-            </form>
+            <div ref={searchBoxRef} style={{ position: 'relative' }}>
+              <form onSubmit={submitGlobalSearch} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                  <input
+                    className="input input-sm"
+                    style={{ width: 210, paddingRight: globalSearch ? 26 : 8 }}
+                    placeholder="Search PO, SKU, supplier, project..."
+                    aria-label="Global search"
+                    value={globalSearch}
+                    onFocus={() => {
+                      if (globalSearch.trim()) setSearchOpen(true);
+                    }}
+                    onChange={(e) => {
+                      setGlobalSearch(e.target.value);
+                      if (e.target.value.trim()) setSearchOpen(true);
+                      else setSearchOpen(false);
+                    }}
+                  />
+                  {globalSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGlobalSearch('');
+                        setSearchResults([]);
+                        setSearchOpen(false);
+                      }}
+                      aria-label="Clear search"
+                      style={{
+                        position: 'absolute',
+                        right: 4,
+                        background: 'transparent',
+                        border: 0,
+                        cursor: 'pointer',
+                        color: 'var(--text-muted)',
+                        display: 'inline-flex',
+                        padding: 2,
+                      }}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+                <button type="submit" className="btn btn-sm" aria-label="Search">
+                  <Search size={14} />
+                </button>
+              </form>
+
+              {searchOpen && globalSearch.trim() && (
+                <div
+                  className="card"
+                  role="listbox"
+                  aria-label="Global search results"
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: '115%',
+                    width: 'min(380px, 90vw)',
+                    maxHeight: 400,
+                    overflowY: 'auto',
+                    zIndex: 50,
+                    boxShadow: 'var(--shadow-md)',
+                    padding: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    <span>{searchLoading ? 'Searching authorized records...' : `${searchResults.length} matching result(s)`}</span>
+                    <button type="button" className="btn btn-sm" onClick={() => setSearchOpen(false)}>Close</button>
+                  </div>
+                  {!searchLoading && searchResults.length === 0 ? (
+                    <div style={{ padding: '10px 6px', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                      No authorized records match &ldquo;{globalSearch.trim()}&rdquo;.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {searchResults.map((hit) => (
+                        <button
+                          key={hit.id}
+                          type="button"
+                          onClick={() => {
+                            navigate(hit.path);
+                            setSearchOpen(false);
+                          }}
+                          style={{
+                            textAlign: 'left',
+                            padding: 8,
+                            borderRadius: 6,
+                            border: '1px solid var(--border-subtle)',
+                            background: 'var(--bg-surface)',
+                            color: 'var(--text-primary)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                            <span className="badge badge-teal">{hit.module}</span>
+                            <StatusBadge status={hit.status} />
+                          </div>
+                          <div style={{ fontWeight: 600, fontSize: 12.5, marginTop: 4 }}>{hit.title}</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{hit.subtitle}</div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
               <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>Site</span>
@@ -325,7 +511,7 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
               {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
             </button>
 
-            <div style={{ position: 'relative' }}>
+            <div ref={notifBoxRef} style={{ position: 'relative' }}>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -351,9 +537,19 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
                 >
                   <div className="card-header">
                     <span className="card-title">Notifications</span>
-                    <button type="button" className="btn btn-sm" onClick={() => setNotifOpen(false)}>
-                      Close
-                    </button>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button type="button" className="btn btn-sm" onClick={refreshNotifications} title="Refresh notifications" aria-label="Refresh notifications">
+                        <RefreshCw size={12} />
+                      </button>
+                      {unreadCount > 0 && (
+                        <button type="button" className="btn btn-sm" onClick={handleMarkAllRead}>
+                          Mark all read
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-sm" onClick={() => setNotifOpen(false)}>
+                        Close
+                      </button>
+                    </div>
                   </div>
                   {notifs.length === 0 ? (
                     <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No notifications yet.</div>
@@ -392,10 +588,80 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
               <span>Assistant</span>
             </button>
 
-            <button type="button" className="btn btn-sm" onClick={onLogout}>
-              <LogOut size={15} />
-              <span>Sign out</span>
-            </button>
+            <div ref={profileBoxRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setProfileMenuOpen((o) => !o)}
+                aria-label="User profile menu"
+              >
+                <User size={15} />
+                <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user.displayName.split(' (')[0]}
+                </span>
+                <ChevronDown size={13} />
+              </button>
+              {profileMenuOpen && (
+                <div
+                  className="card"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: '110%',
+                    width: 240,
+                    zIndex: 45,
+                    boxShadow: 'var(--shadow-md)',
+                    padding: 10,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: 8 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>{user.displayName}</div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{user.email}</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                      {user.role}{user.companyName ? ` · ${user.companyName}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      navigate('/profile');
+                    }}
+                  >
+                    <UserCog size={14} /> Profile &amp; Security
+                  </button>
+                  {user.capabilities.includes('admin:manage') && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'flex-start' }}
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        navigate('/admin');
+                      }}
+                    >
+                      <Settings size={14} /> Admin &amp; Settings
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ justifyContent: 'flex-start', color: 'var(--crit-text)' }}
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      onLogout();
+                    }}
+                  >
+                    <LogOut size={14} /> Sign out
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 

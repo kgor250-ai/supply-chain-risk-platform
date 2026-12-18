@@ -10,6 +10,14 @@ export interface SessionUser {
   userId: string;
   email: string;
   displayName: string;
+  phone?: string | null;
+  department?: string | null;
+  companyName?: string | null;
+  address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  pinCode?: string | null;
+  isDemo?: boolean;
   orgId: string;
   orgName: string;
   orgSlug: string;

@@ -232,6 +232,14 @@ export function loadSessionContext(
         u.id AS user_id,
         u.email,
         u.display_name,
+        u.phone,
+        u.department,
+        u.company_name,
+        u.address,
+        u.city,
+        u.state,
+        u.pin_code,
+        u.is_demo,
         u.active AS user_active,
         u.email_verified,
         u.mfa_enabled,
@@ -258,6 +266,14 @@ export function loadSessionContext(
         user_id: string;
         email: string;
         display_name: string;
+        phone: string | null;
+        department: string | null;
+        company_name: string | null;
+        address: string | null;
+        city: string | null;
+        state: string | null;
+        pin_code: string | null;
+        is_demo: number;
         user_active: number;
         email_verified: number;
         mfa_enabled: number;
@@ -321,6 +337,14 @@ export function loadSessionContext(
     userId: row.user_id,
     email: row.email,
     displayName: row.display_name,
+    phone: row.phone ?? null,
+    department: row.department ?? null,
+    companyName: row.company_name ?? null,
+    address: row.address ?? null,
+    city: row.city ?? null,
+    state: row.state ?? null,
+    pinCode: row.pin_code ?? null,
+    isDemo: Boolean(row.is_demo),
     orgId: row.org_id,
     orgName: row.org_name,
     orgSlug: row.org_slug,

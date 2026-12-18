@@ -21,6 +21,11 @@ export function registerOrganizationRoutes(app: FastifyInstance, db: DatabaseSyn
       sql += ' AND org_type = ?';
       params.push(q.org_type);
     }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      sql += ' AND (LOWER(name) LIKE ? OR LOWER(COALESCE(gstin, \'\')) LIKE ? OR LOWER(city) LIKE ? OR LOWER(registration_number) LIKE ?)';
+      params.push(s, s, s, s);
+    }
     sql += ' ORDER BY created_at DESC';
     const companies = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
 
@@ -102,6 +107,94 @@ export function registerOrganizationRoutes(app: FastifyInstance, db: DatabaseSyn
     return { company: db.prepare('SELECT * FROM companies WHERE id = ?').get(id) };
   });
 
+  app.patch('/api/v1/companies/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'orgs:manage', 'company');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT * FROM companies WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Company not found.');
+
+    const body = (req.body ?? {}) as {
+      name?: string;
+      gstin?: string;
+      contactPerson?: string;
+      email?: string;
+      phone?: string;
+      registeredAddress?: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
+    };
+    if (body.gstin !== undefined && body.gstin.trim() && !GSTIN_REGEX.test(body.gstin.trim().toUpperCase())) {
+      throw new AppError(422, 'INVALID_GSTIN', 'GSTIN must match 15-character Indian GSTIN format.');
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE companies
+       SET name = ?, gstin = ?, contact_person = ?, email = ?, phone = ?,
+           registered_address = ?, city = ?, state = ?, pin_code = ?, updated_at = ?
+       WHERE id = ? AND org_id = ?`
+    ).run(
+      body.name?.trim() || String(existing.name),
+      body.gstin !== undefined ? (body.gstin.trim() ? body.gstin.trim().toUpperCase() : null) : (existing.gstin as string | null),
+      body.contactPerson?.trim() || String(existing.contact_person),
+      body.email?.trim() || String(existing.email),
+      body.phone?.trim() ?? String(existing.phone ?? ''),
+      body.registeredAddress?.trim() ?? String(existing.registered_address ?? ''),
+      body.city?.trim() ?? String(existing.city ?? ''),
+      body.state?.trim() ?? String(existing.state ?? ''),
+      body.pinCode?.trim() ?? String(existing.pin_code ?? ''),
+      now,
+      id,
+      ctx.orgId
+    );
+    recordAuditEvent(db, {
+      orgId: ctx.orgId,
+      actorId: ctx.userId,
+      action: 'COMPANY_UPDATED',
+      entityType: 'company',
+      entityId: id,
+      outcome: 'SUCCESS',
+    });
+    return { company: db.prepare('SELECT * FROM companies WHERE id = ?').get(id) };
+  });
+
+  app.delete('/api/v1/companies/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'orgs:manage', 'company');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT id, name FROM companies WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | { id: string; name: string }
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Company not found.');
+
+    const linkedProjects = db.prepare('SELECT COUNT(*) AS cnt FROM projects WHERE company_id = ?').get(id) as { cnt: number };
+    const linkedMembers = db.prepare('SELECT COUNT(*) AS cnt FROM memberships WHERE company_id = ?').get(id) as { cnt: number };
+    if (linkedProjects.cnt > 0 || linkedMembers.cnt > 0) {
+      throw new AppError(409, 'COMPANY_IN_USE', 'Cannot delete a company linked to active projects or users.');
+    }
+
+    db.prepare('DELETE FROM company_documents WHERE company_id = ?').run(id);
+    db.prepare('DELETE FROM branches WHERE company_id = ?').run(id);
+    db.prepare('DELETE FROM companies WHERE id = ? AND org_id = ?').run(id, ctx.orgId);
+
+    recordAuditEvent(db, {
+      orgId: ctx.orgId,
+      actorId: ctx.userId,
+      action: 'COMPANY_DELETED',
+      entityType: 'company',
+      entityId: id,
+      outcome: 'SUCCESS',
+      details: { name: existing.name },
+    });
+    return { deleted: true, id };
+  });
+
   app.post('/api/v1/companies/:id/verify', async (req) => {
     const ctx = authenticateRequest(db, req);
     requireCsrf(req, ctx);
@@ -175,6 +268,17 @@ export function registerOrganizationRoutes(app: FastifyInstance, db: DatabaseSyn
     const q = (req.query as Record<string, string>) ?? {};
     const siteIds = resolveScopedSiteIds(db, ctx, q.site_id, 'project');
     const placeholders = sqlInPlaceholders(siteIds);
+    const params: string[] = [ctx.orgId, ...siteIds];
+    let where = `WHERE p.org_id = ? AND p.site_id IN (${placeholders})`;
+    if (q.status && q.status !== 'all') {
+      where += ' AND p.status = ?';
+      params.push(q.status);
+    }
+    if (q.search?.trim()) {
+      const s = `%${q.search.trim().toLowerCase()}%`;
+      where += ' AND (LOWER(p.code) LIKE ? OR LOWER(p.name) LIKE ? OR LOWER(p.location) LIKE ? OR LOWER(COALESCE(p.government_dept, \'\')) LIKE ?)';
+      params.push(s, s, s, s);
+    }
 
     const items = db
       .prepare(
@@ -184,10 +288,10 @@ export function registerOrganizationRoutes(app: FastifyInstance, db: DatabaseSyn
          FROM projects p
          JOIN sites s ON s.id = p.site_id
          LEFT JOIN companies c ON c.id = p.company_id
-         WHERE p.org_id = ? AND p.site_id IN (${placeholders})
+         ${where}
          ORDER BY p.start_date DESC`
       )
-      .all(ctx.orgId, ...siteIds);
+      .all(...params);
 
     return { items, scopeSites: siteIds };
   });
@@ -208,27 +312,92 @@ export function registerOrganizationRoutes(app: FastifyInstance, db: DatabaseSyn
       location: string;
     };
     resolveScopedSiteIds(db, ctx, body.siteId, 'project');
+    if (!body.code?.trim() || !body.name?.trim() || !body.startDate || !body.endDate) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Project code, name, start date, and end date are required.');
+    }
+    if (body.endDate < body.startDate) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Project end date cannot be earlier than start date.');
+    }
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO projects (id, org_id, company_id, site_id, code, name, government_dept, budget_inr, start_date, end_date, status, location, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`
-    ).run(
-      id,
-      ctx.orgId,
-      body.companyId ?? null,
-      body.siteId,
-      body.code.trim(),
-      body.name.trim(),
-      body.governmentDept ?? null,
-      Number(body.budgetInr ?? 0),
-      body.startDate,
-      body.endDate,
-      body.location,
-      now,
-      now
-    );
+    try {
+      db.prepare(
+        `INSERT INTO projects (id, org_id, company_id, site_id, code, name, government_dept, budget_inr, start_date, end_date, status, location, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`
+      ).run(
+        id,
+        ctx.orgId,
+        body.companyId ?? null,
+        body.siteId,
+        body.code.trim().toUpperCase(),
+        body.name.trim(),
+        body.governmentDept?.trim() || null,
+        Number(body.budgetInr ?? 0),
+        body.startDate,
+        body.endDate,
+        body.location?.trim() || 'India',
+        now,
+        now
+      );
+    } catch {
+      throw new AppError(409, 'DUPLICATE_PROJECT_CODE', `Project code ${body.code} already exists.`);
+    }
     reply.code(201);
     return { project: db.prepare('SELECT * FROM projects WHERE id = ?').get(id) };
+  });
+
+  app.patch('/api/v1/projects/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'projects:manage', 'project');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT * FROM projects WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Project not found.');
+    resolveScopedSiteIds(db, ctx, String(existing.site_id), 'project');
+
+    const body = (req.body ?? {}) as {
+      name?: string;
+      status?: 'PLANNING' | 'ACTIVE' | 'AT_RISK' | 'COMPLETED';
+      budgetInr?: number;
+      endDate?: string;
+      location?: string;
+    };
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE projects SET name = ?, status = ?, budget_inr = ?, end_date = ?, location = ?, updated_at = ?
+       WHERE id = ? AND org_id = ?`
+    ).run(
+      body.name?.trim() || String(existing.name),
+      body.status ?? String(existing.status),
+      body.budgetInr !== undefined ? Number(body.budgetInr) : Number(existing.budget_inr),
+      body.endDate ?? String(existing.end_date),
+      body.location?.trim() || String(existing.location),
+      now,
+      id,
+      ctx.orgId
+    );
+    return { project: db.prepare('SELECT * FROM projects WHERE id = ?').get(id) };
+  });
+
+  app.delete('/api/v1/projects/:id', async (req) => {
+    const ctx = authenticateRequest(db, req);
+    requireCsrf(req, ctx);
+    requireCapability(db, ctx, 'projects:manage', 'project');
+    const { id } = req.params as { id: string };
+    const existing = db.prepare('SELECT * FROM projects WHERE id = ? AND org_id = ?').get(id, ctx.orgId) as
+      | { id: string; site_id: string }
+      | undefined;
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Project not found.');
+    resolveScopedSiteIds(db, ctx, existing.site_id, 'project');
+
+    const poRef = db.prepare('SELECT COUNT(*) AS cnt FROM purchase_orders WHERE project_id = ?').get(id) as { cnt: number };
+    const prRef = db.prepare('SELECT COUNT(*) AS cnt FROM purchase_requests WHERE project_id = ?').get(id) as { cnt: number };
+    if (poRef.cnt > 0 || prRef.cnt > 0) {
+      throw new AppError(409, 'PROJECT_IN_USE', 'Cannot delete a project with linked purchase requests or orders.');
+    }
+    db.prepare('DELETE FROM projects WHERE id = ? AND org_id = ?').run(id, ctx.orgId);
+    return { deleted: true, id };
   });
 }

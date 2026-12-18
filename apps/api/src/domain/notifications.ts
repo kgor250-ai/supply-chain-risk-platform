@@ -107,3 +107,10 @@ export function markNotificationRead(
     ctx.userId
   );
 }
+
+export function markAllNotificationsRead(db: DatabaseSync, ctx: UserSessionContext): number {
+  const res = db
+    .prepare('UPDATE notifications SET read_at = ? WHERE org_id = ? AND user_id = ? AND read_at IS NULL')
+    .run(new Date().toISOString(), ctx.orgId, ctx.userId);
+  return Number(res.changes ?? 0);
+}
