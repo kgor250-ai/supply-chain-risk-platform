@@ -21,9 +21,13 @@ import type { DbClient } from '../db/client.js';
 import { recordAuditEvent } from '../domain/audit.js';
 import { AppError } from '../domain/types.js';
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[+0-9\-\s()]{7,20}$/;
 
-function setSessionCookie(reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown }, token: string) {
+function setSessionCookie(
+  reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown },
+  token: string
+) {
   reply.setCookie(SESSION_COOKIE_NAME, token, {
     path: '/',
     httpOnly: true,
@@ -68,18 +72,18 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
     return { enabled: true, accounts };
   });
 
-  // Phase 3.2 - 3.4: Request single-use 6-digit Passwordless Email OTP
+  // Request single-use 6-digit Email OTP
   app.post('/api/v1/auth/otp/request', async (req) => {
-    const body = (req.body ?? {}) as { email?: string };
-    const result = await requestEmailOtp(db, {
+    const body = (req.body ?? {}) as { email?: string; purpose?: 'AUTH' | 'REGISTER' | 'LOGIN_2FA' | 'PASSWORD_RESET' };
+    return requestEmailOtp(db, {
       email: body.email ?? '',
       ipAddress: req.ip ?? 'local',
       userAgent: String(req.headers['user-agent'] ?? 'web'),
+      purpose: body.purpose ?? 'AUTH',
     });
-    return result;
   });
 
-  // Phase 3.5 - 3.8: Verify 6-digit Email OTP -> Login existing user OR start Onboarding for new user
+  // Passwordless Email OTP verify -> Sign in existing user OR start onboarding for new verified email
   app.post('/api/v1/auth/otp/verify', async (req, reply) => {
     const body = (req.body ?? {}) as { email?: string; otp?: string; mfaCode?: string };
     const ip = req.ip ?? 'local';
@@ -93,7 +97,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
     });
 
     const now = new Date().toISOString();
-    let user = await db.queryOne<{
+    const user = await db.queryOne<{
       id: string;
       email: string;
       display_name: string;
@@ -110,7 +114,6 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
     );
 
     if (!user) {
-      // Phase 3.7: Verified new email -> create verified user in ONBOARDING state (never auto-assign org-apex-pilot)
       const userId = crypto.randomUUID();
       await db.execute(
         `INSERT INTO users (
@@ -132,96 +135,332 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
       return { user: ctx, onboardingRequired: true };
     }
 
-    if (!user.active || user.approval_status === 'SUSPENDED' || user.approval_status === 'REJECTED') {
-      await db.execute(
-        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
-         VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'LOCKED', ?, ?, ?)`,
-        [crypto.randomUUID(), email, ip, ua, `Account status: ${user.approval_status}`, user.id, now]
-      );
-      throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}. Contact platform administration.`);
+    return completeUserSession(db, reply, req, user, {
+      ip,
+      ua,
+      now,
+      mfaCode: body.mfaCode,
+      loginReason: 'Signed in via Email OTP',
+    });
+  });
+
+  // Register new user with Email + Password -> sends 6-digit OTP to email (must verify before signing in / onboarding)
+  app.post('/api/v1/auth/register', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      email?: string;
+      displayName?: string;
+      password?: string;
+      phone?: string;
+      jobTitle?: string;
+      department?: string;
+      companyName?: string;
+    };
+    const email = body.email?.trim().toLowerCase() ?? '';
+    const displayName = body.displayName?.trim() ?? '';
+    const password = body.password ?? '';
+    const phone = body.phone?.trim() ?? '';
+    const jobTitle = body.jobTitle?.trim() ?? '';
+    const department = body.department?.trim() ?? '';
+    const companyName = body.companyName?.trim() ?? '';
+
+    const fieldErrors: Record<string, string> = {};
+    if (!displayName || displayName.length < 2) {
+      fieldErrors.displayName = 'Full name must be at least 2 characters.';
+    }
+    if (!email || !EMAIL_REGEX.test(email)) {
+      fieldErrors.email = 'Enter a valid email address.';
+    }
+    if (!password || password.length < 8) {
+      fieldErrors.password = 'Password must be at least 8 characters.';
+    }
+    if (phone && !PHONE_REGEX.test(phone)) {
+      fieldErrors.phone = 'Enter a valid phone number (7-20 digits/symbols).';
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new AppError(422, 'VALIDATION_ERROR', Object.values(fieldErrors)[0], fieldErrors);
     }
 
+    const existing = await db.queryOne<{
+      id: string;
+      email_verified: number;
+      onboarding_status: string;
+    }>('SELECT id, email_verified, onboarding_status FROM users WHERE LOWER(email) = ?', [email]);
+
+    if (existing && existing.email_verified === 1) {
+      throw new AppError(409, 'EMAIL_EXISTS', 'An account with this email already exists. Please Sign In.');
+    }
+
+    const now = new Date().toISOString();
+    const pwHash = hashPassword(password);
+
+    if (existing && existing.email_verified === 0) {
+      await db.execute(
+        `UPDATE users
+         SET display_name = ?, password_hash = ?, phone = ?, job_title = ?, department = ?, company_name = ?, updated_at = ?
+         WHERE id = ?`,
+        [displayName, pwHash, phone || null, jobTitle || null, department || null, companyName || null, now, existing.id]
+      );
+    } else {
+      const userId = crypto.randomUUID();
+      await db.execute(
+        `INSERT INTO users (
+          id, email, display_name, password_hash, identity_subject, active, email_verified, is_demo,
+          is_privileged, onboarding_status, approval_status, phone, job_title, department, company_name, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 1, 0, 0, 0, 'INCOMPLETE', 'ONBOARDING', ?, ?, ?, ?, ?, ?)`,
+        [
+          userId,
+          email,
+          displayName,
+          pwHash,
+          `local:${email}`,
+          phone || null,
+          jobTitle || null,
+          department || null,
+          companyName || null,
+          now,
+          now,
+        ]
+      );
+    }
+
+    const otpMeta = await requestEmailOtp(db, {
+      email,
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
+      purpose: 'REGISTER',
+    });
+
+    reply.code(201);
+    return {
+      otpRequired: true,
+      email,
+      expiresInSeconds: otpMeta.expiresInSeconds,
+      resendCooldownSeconds: otpMeta.resendCooldownSeconds,
+      message: `Registration saved. Enter the 6-digit OTP sent to ${email} to verify your email.`,
+    };
+  });
+
+  // Verify Email OTP for newly registered user -> marks email_verified = 1 and starts onboarding session
+  app.post('/api/v1/auth/register/verify-otp', async (req, reply) => {
+    const body = (req.body ?? {}) as { email?: string; otp?: string };
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+
+    const { email } = await verifyEmailOtp(db, {
+      email: body.email ?? '',
+      otp: body.otp ?? '',
+      ipAddress: ip,
+      userAgent: ua,
+    });
+
+    const user = await db.queryOne<{
+      id: string;
+      email: string;
+      display_name: string;
+      active: number;
+      is_privileged: number;
+      mfa_enabled: number;
+      onboarding_status: string;
+      approval_status: string;
+    }>(
+      `SELECT id, email, display_name, active, is_privileged, mfa_enabled, onboarding_status, approval_status
+       FROM users WHERE LOWER(email) = ?`,
+      [email]
+    );
+    if (!user) throw new AppError(404, 'NOT_FOUND', 'Registration record not found.');
+
+    const now = new Date().toISOString();
     await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
 
-    // Check membership state
-    const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
-      `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
-      [user.id]
+    return completeUserSession(db, reply, req, user, {
+      ip,
+      ua,
+      now,
+      loginReason: 'Email verified on registration',
+    });
+  });
+
+  // Email + Password Sign In:
+  // - Demo accounts (is_demo = 1) sign in directly when ENABLE_DEMO_LOGIN=true
+  // - Registered standard users verify password AND send 6-digit Email OTP to their inbox!
+  app.post('/api/v1/auth/login', async (req, reply) => {
+    const body = (req.body ?? {}) as { email?: string; password?: string; mfaCode?: string };
+    const email = body.email?.trim().toLowerCase();
+    const password = body.password ?? '';
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+
+    if (!email || !password) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Email and password are required.');
+    }
+
+    const user = await db.queryOne<{
+      id: string;
+      email: string;
+      display_name: string;
+      password_hash: string;
+      active: number;
+      is_demo: number;
+      is_privileged: number;
+      mfa_enabled: number;
+      onboarding_status: string;
+      approval_status: string;
+    }>(
+      `SELECT id, email, display_name, password_hash, active, is_demo, is_privileged, mfa_enabled, onboarding_status, approval_status
+       FROM users
+       WHERE LOWER(email) = ?
+       LIMIT 1`,
+      [email]
     );
 
-    if (user.approval_status === 'PENDING_APPROVAL' || mem?.status === 'PENDING_APPROVAL') {
-      await db.execute(
-        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
-         VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'PENDING_APPROVAL', 'Awaiting administrator approval', ?, ?, ?)`,
-        [crypto.randomUUID(), email, ip, ua, user.id, mem?.org_id ?? null, now]
-      );
-      throw new AppError(
-        403,
-        'ACCOUNT_PENDING_APPROVAL',
-        'Your organization or privileged account is pending administrator verification and approval.'
-      );
+    if (!user) {
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
     }
 
-    if (mem && mem.status === 'SUSPENDED') {
-      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your organization membership is suspended.');
-    }
-
-    // Phase 3.8: Privileged account MFA check
-    const requiresMfa = Boolean(user.is_privileged || user.mfa_enabled || (mem && ['super_admin', 'government'].includes(mem.role)));
-    if (requiresMfa && !body.mfaCode) {
-      // Issue a single-use server-side MFA verification challenge token so the user does not have to re-request OTP
-      const mfaToken = crypto.randomBytes(24).toString('hex');
-      await db.execute(
-        `INSERT INTO password_resets (id, user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
-        [crypto.randomUUID(), user.id, `mfa:${mfaToken}`, new Date(Date.now() + 5 * 60_000).toISOString(), now]
-      );
-      return {
-        mfaRequired: true,
-        challengeToken: mfaToken,
-        message: 'Privileged / MFA-protected account requires a second verification factor.',
-      };
-    }
-
-    if (requiresMfa && body.mfaCode !== config.privilegedMfaCode) {
-      throw new AppError(401, 'INVALID_MFA', 'Invalid authenticator verification code.');
-    }
-
-    const orgId = mem?.status === 'ACTIVE' ? mem.org_id : null;
-    const session = await createDbSession(db, { userId: user.id, orgId, ipAddress: ip, userAgent: ua });
-    const ctx = await loadSessionContext(db, user.id, orgId, session.csrfToken, session.sessionId);
-
-    await db.execute(
-      `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
-       VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'SUCCESS', ?, ?, ?, ?)`,
-      [
-        crypto.randomUUID(),
-        email,
+    if (user.is_demo === 1 && config.enableDemoLogin) {
+      if (!verifyPassword(password, user.password_hash)) {
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid demo credentials.');
+      }
+      return completeUserSession(db, reply, req, user, {
         ip,
         ua,
-        ctx.onboardingRequired ? 'Verified; resuming onboarding' : 'Signed in via Email OTP',
-        user.id,
-        orgId,
-        now,
-      ]
-    );
-
-    if (orgId) {
-      await recordAuditEvent(db, {
-        orgId,
-        actorId: user.id,
-        action: 'LOGIN_OTP_SUCCESS',
-        entityType: 'user',
-        entityId: user.id,
-        outcome: 'SUCCESS',
-        details: { role: ctx.role },
+        now: new Date().toISOString(),
+        mfaCode: body.mfaCode,
+        skipPrivilegedMfa: true,
+        loginReason: 'Signed in via Demo Sandbox',
       });
     }
 
-    setSessionCookie(reply, session.token);
-    return { user: ctx, onboardingRequired: ctx.onboardingRequired };
+    if (!user.password_hash) {
+      throw new AppError(
+        403,
+        'OTP_ONLY_ACCOUNT',
+        'This account uses passwordless Email OTP. Use "Send OTP to Email" or reset password.'
+      );
+    }
+
+    if (!verifyPassword(password, user.password_hash)) {
+      await db.execute(
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
+         VALUES (?, ?, ?, ?, 'PASSWORD', 'SKIPPED', 'FAILED', 'FAILED', 'Invalid password', ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, user.id, new Date().toISOString()]
+      );
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    if (!user.active || user.approval_status === 'SUSPENDED' || user.approval_status === 'REJECTED') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}.`);
+    }
+
+    // Password is valid -> now issue Email OTP challenge and send 6-digit OTP to their email!
+    const otpMeta = await requestEmailOtp(db, {
+      email,
+      ipAddress: ip,
+      userAgent: ua,
+      purpose: 'LOGIN_2FA',
+    });
+
+    const challengeToken = crypto.randomBytes(24).toString('hex');
+    await db.execute(
+      `INSERT INTO password_resets (id, user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        user.id,
+        `login2fa:${challengeToken}`,
+        new Date(Date.now() + 10 * 60_000).toISOString(),
+        new Date().toISOString(),
+      ]
+    );
+
+    return {
+      otpRequired: true,
+      challengeToken,
+      email,
+      expiresInSeconds: otpMeta.expiresInSeconds,
+      resendCooldownSeconds: otpMeta.resendCooldownSeconds,
+      message: `Password verified. Enter the 6-digit OTP sent to ${email}.`,
+    };
   });
 
-  // Complete MFA step for privileged accounts after Email OTP verification
+  // Complete Email + Password Sign In by verifying the 6-digit Email OTP sent to inbox
+  app.post('/api/v1/auth/login/verify-otp', async (req, reply) => {
+    const body = (req.body ?? {}) as { email?: string; challengeToken?: string; otp?: string; mfaCode?: string };
+    const ip = req.ip ?? 'local';
+    const ua = String(req.headers['user-agent'] ?? 'web');
+    const now = new Date().toISOString();
+
+    if (!body.challengeToken?.trim()) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Login challenge token is required. Please sign in again.');
+    }
+
+    const chRow = await db.queryOne<{ id: string; user_id: string; expires_at: string }>(
+      `SELECT id, user_id, expires_at FROM password_resets WHERE token = ? AND used_at IS NULL`,
+      [`login2fa:${body.challengeToken.trim()}`]
+    );
+    if (!chRow || chRow.expires_at < now) {
+      throw new AppError(401, 'INVALID_LOGIN_CHALLENGE', 'Sign-in verification expired. Re-enter email and password.');
+    }
+
+    const { email } = await verifyEmailOtp(db, {
+      email: body.email ?? '',
+      otp: body.otp ?? '',
+      ipAddress: ip,
+      userAgent: ua,
+    });
+
+    const user = await db.queryOne<{
+      id: string;
+      email: string;
+      display_name: string;
+      active: number;
+      is_privileged: number;
+      mfa_enabled: number;
+      onboarding_status: string;
+      approval_status: string;
+    }>(
+      `SELECT id, email, display_name, active, is_privileged, mfa_enabled, onboarding_status, approval_status
+       FROM users WHERE id = ? AND LOWER(email) = ?`,
+      [chRow.user_id, email]
+    );
+    if (!user) throw new AppError(401, 'INVALID_LOGIN_CHALLENGE', 'User challenge mismatch.');
+
+    await db.execute('UPDATE password_resets SET used_at = ? WHERE id = ?', [now, chRow.id]);
+    await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
+
+    return completeUserSession(db, reply, req, user, {
+      ip,
+      ua,
+      now,
+      mfaCode: body.mfaCode,
+      loginReason: 'Signed in via Password + Email OTP',
+    });
+  });
+
+  // Reset password via Email OTP
+  app.post('/api/v1/auth/reset-password-otp', async (req) => {
+    const body = (req.body ?? {}) as { email?: string; otp?: string; newPassword?: string };
+    if (!body.newPassword || body.newPassword.length < 8) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'New password must be at least 8 characters.');
+    }
+    const { email } = await verifyEmailOtp(db, {
+      email: body.email ?? '',
+      otp: body.otp ?? '',
+      ipAddress: req.ip ?? 'local',
+      userAgent: String(req.headers['user-agent'] ?? 'web'),
+    });
+    const user = await db.queryOne<{ id: string }>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
+    if (!user) throw new AppError(404, 'NOT_FOUND', 'No account found for this email.');
+    const now = new Date().toISOString();
+    await db.execute('UPDATE users SET password_hash = ?, email_verified = 1, updated_at = ? WHERE id = ?', [
+      hashPassword(body.newPassword),
+      now,
+      user.id,
+    ]);
+    await revokeAllUserSessions(db, user.id);
+    return { ok: true, message: 'Password updated successfully. You can now sign in.' };
+  });
+
+  // Complete MFA step for privileged accounts after OTP verification
   app.post('/api/v1/auth/mfa/verify', async (req, reply) => {
     const body = (req.body ?? {}) as { challengeToken?: string; mfaCode?: string };
     if (!body.challengeToken?.trim() || !body.mfaCode?.trim()) {
@@ -267,60 +506,6 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
 
     setSessionCookie(reply, session.token);
     return { user: ctx, onboardingRequired: ctx.onboardingRequired };
-  });
-
-  // Demo-only quick sign-in endpoint for seeded local pilot personas (only when ENABLE_DEMO_LOGIN=true)
-  app.post('/api/v1/auth/login', async (req, reply) => {
-    const body = (req.body ?? {}) as { email?: string; password?: string; mfaCode?: string };
-    const email = body.email?.trim().toLowerCase();
-    const password = body.password ?? '';
-
-    if (!email || !password) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'Email and password are required.');
-    }
-
-    const user = await db.queryOne<{
-      id: string;
-      email: string;
-      password_hash: string;
-      active: number;
-      is_demo: number;
-      mfa_enabled: number;
-      org_id: string;
-      membership_status: string;
-    }>(
-      `SELECT u.id, u.email, u.password_hash, u.active, u.is_demo, u.mfa_enabled, m.org_id, m.status AS membership_status
-       FROM users u
-       JOIN memberships m ON m.user_id = u.id
-       WHERE LOWER(u.email) = ?
-       LIMIT 1`,
-      [email]
-    );
-
-    if (!user || !user.is_demo || !config.enableDemoLogin) {
-      throw new AppError(
-        403,
-        'OTP_REQUIRED',
-        'Standard accounts use passwordless Email OTP sign-in. Enter your email to receive a 6-digit verification code.'
-      );
-    }
-
-    if (!verifyPassword(password, user.password_hash)) {
-      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid demo credentials.');
-    }
-    if (!user.active || user.membership_status !== 'ACTIVE') {
-      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Demo account is inactive.');
-    }
-
-    const session = await createDbSession(db, {
-      userId: user.id,
-      orgId: user.org_id,
-      ipAddress: req.ip ?? 'local',
-      userAgent: String(req.headers['user-agent'] ?? 'web'),
-    });
-    const ctx = await loadSessionContext(db, user.id, user.org_id, session.csrfToken, session.sessionId);
-    setSessionCookie(reply, session.token);
-    return { user: ctx };
   });
 
   app.post('/api/v1/auth/logout', async (req, reply) => {
@@ -609,4 +794,113 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
     );
     return { ok: true };
   });
+}
+
+async function completeUserSession(
+  db: DbClient,
+  reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown },
+  req: { ip?: string; headers: Record<string, unknown> },
+  user: {
+    id: string;
+    email: string;
+    active: number;
+    is_privileged: number;
+    mfa_enabled: number;
+    approval_status: string;
+  },
+  meta: {
+    ip: string;
+    ua: string;
+    now: string;
+    mfaCode?: string;
+    skipPrivilegedMfa?: boolean;
+    loginReason: string;
+  }
+) {
+  if (!user.active || user.approval_status === 'SUSPENDED' || user.approval_status === 'REJECTED') {
+    await db.execute(
+      `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
+       VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'LOCKED', ?, ?, ?)`,
+      [crypto.randomUUID(), user.email, meta.ip, meta.ua, `Account status: ${user.approval_status}`, user.id, meta.now]
+    );
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}. Contact platform administration.`);
+  }
+
+  await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [meta.now, user.id]);
+
+  const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
+    `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+    [user.id]
+  );
+
+  if (user.approval_status === 'PENDING_APPROVAL' || mem?.status === 'PENDING_APPROVAL') {
+    await db.execute(
+      `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
+       VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'PENDING_APPROVAL', 'Awaiting administrator approval', ?, ?, ?)`,
+      [crypto.randomUUID(), user.email, meta.ip, meta.ua, user.id, mem?.org_id ?? null, meta.now]
+    );
+    throw new AppError(
+      403,
+      'ACCOUNT_PENDING_APPROVAL',
+      'Your organization or privileged account is pending administrator verification and approval.'
+    );
+  }
+
+  if (mem && mem.status === 'SUSPENDED') {
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your organization membership is suspended.');
+  }
+
+  const requiresMfa =
+    !meta.skipPrivilegedMfa &&
+    Boolean(user.is_privileged || user.mfa_enabled || (mem && ['super_admin', 'government'].includes(mem.role)));
+  if (requiresMfa && !meta.mfaCode) {
+    const mfaToken = crypto.randomBytes(24).toString('hex');
+    await db.execute(
+      `INSERT INTO password_resets (id, user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), user.id, `mfa:${mfaToken}`, new Date(Date.now() + 5 * 60_000).toISOString(), meta.now]
+    );
+    return {
+      mfaRequired: true,
+      challengeToken: mfaToken,
+      message: 'Privileged / MFA-protected account requires a second verification factor.',
+    };
+  }
+
+  if (requiresMfa && meta.mfaCode !== config.privilegedMfaCode) {
+    throw new AppError(401, 'INVALID_MFA', 'Invalid authenticator verification code.');
+  }
+
+  const orgId = mem?.status === 'ACTIVE' ? mem.org_id : null;
+  const session = await createDbSession(db, { userId: user.id, orgId, ipAddress: meta.ip, userAgent: meta.ua });
+  const ctx = await loadSessionContext(db, user.id, orgId, session.csrfToken, session.sessionId);
+
+  await db.execute(
+    `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
+     VALUES (?, ?, ?, ?, 'VERIFIED', 'SENT', 'VERIFIED', 'SUCCESS', ?, ?, ?, ?)`,
+    [
+      crypto.randomUUID(),
+      user.email,
+      meta.ip,
+      meta.ua,
+      ctx.onboardingRequired ? 'Verified; onboarding required' : meta.loginReason,
+      user.id,
+      orgId,
+      meta.now,
+    ]
+  );
+
+  if (orgId) {
+    await recordAuditEvent(db, {
+      orgId,
+      actorId: user.id,
+      action: 'LOGIN_SUCCESS',
+      entityType: 'user',
+      entityId: user.id,
+      outcome: 'SUCCESS',
+      details: { role: ctx.role, method: meta.loginReason },
+    });
+  }
+
+  setSessionCookie(reply, session.token);
+  return { user: ctx, onboardingRequired: ctx.onboardingRequired };
 }

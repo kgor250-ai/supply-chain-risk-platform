@@ -370,4 +370,58 @@ describe('V3.0 Enterprise Multi-Tenant, Passwordless Email OTP & Onboarding Suit
     const revokedMe = await app.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: joinedCookie } });
     expect(revokedMe.statusCode).toBe(401);
   });
+
+  it('Register + Sign In with Email + Password requires 6-digit Email OTP verification before session issuance', async () => {
+    const email = 'twofactor.user@tenant-twofa.example';
+
+    // 1. Register sends OTP to inbox; password alone cannot log in without OTP
+    const regRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        displayName: 'Kishan Enterprise User',
+        email,
+        phone: '+91-9876500011',
+        companyName: 'Kishan Supply Chain Ltd',
+        password: 'MyStrongPassword!2026',
+      },
+    });
+    expect(regRes.statusCode).toBe(201);
+    expect(regRes.json().otpRequired).toBe(true);
+    const regOtp = sentOtps[sentOtps.length - 1].otp;
+
+    // Verify registration OTP -> marks email_verified = 1
+    const regVerRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register/verify-otp',
+      payload: { email, otp: regOtp },
+    });
+    expect(regVerRes.statusCode).toBe(200);
+    expect(regVerRes.json().onboardingRequired).toBe(true);
+
+    // Clear cooldown for immediate test of Sign In -> Email + Password -> Email OTP
+    await db.execute('UPDATE email_otps SET resend_available_at = ? WHERE email = ?', ['2020-01-01T00:00:00Z', email]);
+
+    // 2. Sign In with Email + Password returns otpRequired + challengeToken (does NOT grant session cookie yet)
+    const loginStep1 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email, password: 'MyStrongPassword!2026' },
+    });
+    expect(loginStep1.statusCode).toBe(200);
+    expect(loginStep1.json().otpRequired).toBe(true);
+    expect(loginStep1.json().challengeToken).toBeTruthy();
+    expect(loginStep1.headers['set-cookie']).toBeUndefined();
+
+    const loginOtp = sentOtps[sentOtps.length - 1].otp;
+    const loginStep2 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login/verify-otp',
+      payload: { email, challengeToken: loginStep1.json().challengeToken, otp: loginOtp },
+    });
+    expect(loginStep2.statusCode).toBe(200);
+    expect(loginStep2.headers['set-cookie']).toBeTruthy();
+    expect(loginStep2.json().user.displayName).toBe('Kishan Enterprise User');
+    expect(loginStep2.json().user.email).toBe(email);
+  });
 });

@@ -72,7 +72,7 @@ export async function recordLoginAttempt(
 
 export async function requestEmailOtp(
   db: DbClient,
-  params: { email: string; ipAddress: string; userAgent: string }
+  params: { email: string; ipAddress: string; userAgent: string; purpose?: 'AUTH' | 'REGISTER' | 'LOGIN_2FA' | 'PASSWORD_RESET' }
 ): Promise<{
   attemptId: string;
   email: string;
@@ -164,8 +164,8 @@ export async function requestEmailOtp(
     await tx.execute(
       `INSERT INTO email_otps (
         id, email, otp_hash, purpose, expires_at, resend_available_at, attempts, max_attempts, ip_address, created_at
-      ) VALUES (?, ?, ?, 'AUTH', ?, ?, 0, ?, ?, ?)`,
-      [otpId, email, otpHash, expiresAt, resendAvailableAt, MAX_OTP_ATTEMPTS, params.ipAddress, nowIso]
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      [otpId, email, otpHash, params.purpose ?? 'AUTH', expiresAt, resendAvailableAt, MAX_OTP_ATTEMPTS, params.ipAddress, nowIso]
     );
   });
 
@@ -196,7 +196,7 @@ export async function requestEmailOtp(
     email,
     ipAddress: params.ipAddress,
     userAgent: params.userAgent,
-    otpRequestStatus: 'SENT',
+    otpRequestStatus: params.purpose ? `SENT:${params.purpose}` : 'SENT',
     emailDeliveryStatus: 'DELIVERED',
     verificationStatus: 'PENDING',
     outcome: 'OTP_SENT',
