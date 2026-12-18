@@ -678,4 +678,55 @@ table.data-table tr.selected td {
   .kpi-grid {
     grid-template-columns: 1fr;
   }
+  .login-box {
+    padding: 20px 16px;
+  }
+}
+
+/* Auth & Onboarding Centered Shell */
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: radial-gradient(circle at top left, #eef2ff 0%, var(--bg-canvas) 45%, #ecfdf5 100%);
+}
+
+[data-theme='dark'] .login-page {
+  background: var(--bg-canvas);
+}
+
+.login-box {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 28px;
+}
+
+.demo-grid {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.demo-pill {
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.demo-pill:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
 }

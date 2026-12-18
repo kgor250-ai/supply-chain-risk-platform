@@ -27,10 +27,23 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [demoAccounts, setDemoAccounts] = useState<DemoAccount[]>([]);
   const [showDemo, setShowDemo] = useState(false);
+  const [dbWarning, setDbWarning] = useState<string | null>(null);
 
   const digitRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   useEffect(() => {
+    apiRequest<{ status: string; code?: string; message?: string }>('/health')
+      .then((h) => {
+        if (h.status !== 'ok') {
+          setDbWarning(h.message ?? 'Database dependency is not configured yet.');
+        }
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.code === 'DATABASE_NOT_CONFIGURED') {
+          setDbWarning(err.message);
+        }
+      });
+
     apiRequest<{ enabled: boolean; accounts: DemoAccount[] }>('/auth/demo-accounts')
       .then((res) => {
         if (res.enabled && res.accounts.length > 0) setDemoAccounts(res.accounts);
@@ -214,31 +227,43 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
 
   return (
     <div className="login-page">
-      <div className="login-box" style={{ maxWidth: 520 }}>
-        <div style={{ marginBottom: 18 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+      <div className="login-box">
+        <div style={{ marginBottom: 20 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6 }}>
             <div
               style={{
-                width: 34,
-                height: 34,
-                borderRadius: 6,
-                background: 'var(--navy-900)',
-                color: '#fff',
+                width: 38,
+                height: 38,
+                borderRadius: 8,
+                background: 'var(--nav-bg)',
+                color: '#ffffff',
                 display: 'grid',
                 placeItems: 'center',
                 fontWeight: 800,
+                fontSize: 14,
+                flexShrink: 0,
               }}
             >
               SC
             </div>
             <div>
-              <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>Supply Chain Intelligence Platform</h1>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
+                Supply Chain Intelligence Platform
+              </h1>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
                 Enterprise Multi-Tenant Control Tower · Passwordless Email OTP
               </div>
             </div>
           </div>
         </div>
+
+        {dbWarning && (
+          <div className="banner banner-warn" style={{ marginBottom: 14 }}>
+            <div>
+              <strong>Setup Pending:</strong> {dbWarning}
+            </div>
+          </div>
+        )}
 
         <ErrorBanner error={error} />
         {infoMsg && (
