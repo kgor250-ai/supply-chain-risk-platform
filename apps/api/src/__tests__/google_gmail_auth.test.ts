@@ -438,7 +438,7 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
     expect(JSON.stringify(provJson)).not.toContain('test-refresh-token');
   });
 
-  it('Supports direct Email + Password Register & Login into isolated Onboarding when requireEmailOtp is disabled', async () => {
+  it('Supports direct Email + Password Register & Login straight into isolated workspace when requireEmailOtp is disabled', async () => {
     config.requireEmailOtp = false;
 
     const regRes = await app.inject({
@@ -450,19 +450,29 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
         phone: '9428366754',
         companyName: 'tender247',
         password: 'StrongPassword#2026',
+        workspaceMode: 'SAMPLE_PACK',
       },
     });
     expect(regRes.statusCode).toBe(201);
     const regJson = regRes.json();
     expect(regJson.otpRequired).toBe(false);
-    expect(regJson.onboardingRequired).toBe(true);
+    expect(regJson.onboardingRequired).toBe(false);
     expect(regJson.user.displayName).toBe('Gor Kishan');
     expect(regJson.user.phone).toBe('9428366754');
-    expect(regJson.user.companyName).toBe('tender247');
-    expect(regJson.user.orgId).toBe('');
+    expect(regJson.user.orgName).toBe('tender247');
+    expect(regJson.user.orgId).toMatch(/^org-/);
 
     const cookie = cookiePair(regRes.headers['set-cookie'], 'sc_session');
     expect(cookie).toBeTruthy();
+
+    // Isolated sample pack created inside user's own org only
+    const suppliersRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/suppliers',
+      headers: { cookie },
+    });
+    expect(suppliersRes.statusCode).toBe(200);
+    expect(suppliersRes.json().items.length).toBeGreaterThan(0);
 
     // Duplicate registration blocked (409)
     const dupRes = await app.inject({
@@ -498,7 +508,8 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
       payload: { email: 'kppgor728@gmail.com', password: 'StrongPassword#2026' },
     });
     expect(loginRes.statusCode).toBe(200);
+    expect(loginRes.json().onboardingRequired).toBe(false);
     expect(loginRes.json().user.displayName).toBe('Gor Kishan');
-    expect(loginRes.json().user.phone).toBe('9428366754');
+    expect(loginRes.json().user.orgName).toBe('tender247');
   });
 });

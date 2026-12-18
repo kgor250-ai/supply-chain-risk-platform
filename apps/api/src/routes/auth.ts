@@ -26,6 +26,7 @@ import {
 } from '../auth/session.js';
 import { config } from '../config.js';
 import type { DbClient } from '../db/client.js';
+import { provisionIsolatedOrganization } from '../db/provisionOrg.js';
 import { recordAuditEvent } from '../domain/audit.js';
 import { AppError } from '../domain/types.js';
 import {
@@ -295,6 +296,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
       jobTitle?: string;
       department?: string;
       companyName?: string;
+      workspaceMode?: 'CLEAN' | 'SAMPLE_PACK';
     };
     const email = body.email?.trim().toLowerCase() ?? '';
     const displayName = body.displayName?.trim() ?? '';
@@ -367,20 +369,35 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
     if (!config.requireEmailOtp) {
       const ip = req.ip ?? 'local';
       const ua = String(req.headers['user-agent'] ?? 'web');
+      const provisioned = await provisionIsolatedOrganization(db, {
+        userId,
+        email,
+        fullName: displayName,
+        phone: phone || null,
+        jobTitle: jobTitle || null,
+        department: department || null,
+        companyName: companyName || `${displayName} Workspace`,
+        workspaceMode: body.workspaceMode === 'SAMPLE_PACK' ? 'SAMPLE_PACK' : 'CLEAN',
+      });
       await db.execute(
-        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
-         VALUES (?, ?, ?, ?, 'SKIPPED', 'SKIPPED', 'PASSWORD_REGISTERED', 'SUCCESS', 'Registered via Email + Password; starting onboarding', ?, ?)`,
-        [crypto.randomUUID(), email, ip, ua, userId, now]
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)
+         VALUES (?, ?, ?, ?, 'SKIPPED', 'SKIPPED', 'PASSWORD_REGISTERED', 'SUCCESS', 'Registered via Email + Password', ?, ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, userId, provisioned.orgId, now]
       );
-      const session = await createDbSession(db, { userId, orgId: null, ipAddress: ip, userAgent: ua });
-      const ctx = await loadSessionContext(db, userId, null, session.csrfToken, session.sessionId);
+      const session = await createDbSession(db, {
+        userId,
+        orgId: provisioned.orgId,
+        ipAddress: ip,
+        userAgent: ua,
+      });
+      const ctx = await loadSessionContext(db, userId, provisioned.orgId, session.csrfToken, session.sessionId);
       setSessionCookie(reply, session.token);
       reply.code(201);
       return {
         otpRequired: false,
         user: ctx,
-        onboardingRequired: true,
-        message: 'Account created successfully. Continuing to organization setup.',
+        onboardingRequired: ctx.onboardingRequired,
+        message: 'Account created and workspace initialized.',
       };
     }
 
@@ -520,6 +537,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
         now: new Date().toISOString(),
         mfaCode: body.mfaCode,
         skipEmailVerifyUpdate: true,
+        autoProvisionIncompleteOrg: true,
         loginReason: 'Signed in via Email + Password',
       });
     }
@@ -732,6 +750,22 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
 
   app.get('/api/v1/me', async (req) => {
     const ctx = await authenticateSessionOnly(db, req);
+    if (!config.requireEmailOtp && ctx.onboardingRequired && !ctx.orgId && !ctx.isDemo && ctx.onboardingStatus !== 'PENDING_APPROVAL') {
+      const provisioned = await provisionIsolatedOrganization(db, {
+        userId: ctx.userId,
+        email: ctx.email,
+        fullName: ctx.displayName || ctx.email.split('@')[0],
+        phone: ctx.phone ?? null,
+        companyName: ctx.companyName?.trim() || `${ctx.displayName || 'Enterprise'} Workspace`,
+        workspaceMode: 'SAMPLE_PACK',
+      });
+      if (ctx.sessionId) {
+        await db.execute('UPDATE sessions SET org_id = ? WHERE id = ?', [provisioned.orgId, ctx.sessionId]);
+      }
+      return {
+        user: await loadSessionContext(db, ctx.userId, provisioned.orgId, ctx.csrfToken, ctx.sessionId),
+      };
+    }
     return { user: ctx };
   });
 
@@ -1012,6 +1046,7 @@ async function completeUserSession(
     mfaCode?: string;
     skipPrivilegedMfa?: boolean;
     skipEmailVerifyUpdate?: boolean;
+    autoProvisionIncompleteOrg?: boolean;
     loginReason: string;
   }
 ) {
@@ -1038,10 +1073,26 @@ async function completeUserSession(
     ]);
   }
 
-  const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
+  let mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
     `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
     [user.id]
   );
+
+  if (!mem && meta.autoProvisionIncompleteOrg && user.approval_status !== 'PENDING_APPROVAL') {
+    const profile = await db.queryOne<{ display_name: string; phone: string | null; company_name: string | null }>(
+      'SELECT display_name, phone, company_name FROM users WHERE id = ?',
+      [user.id]
+    );
+    const provisioned = await provisionIsolatedOrganization(db, {
+      userId: user.id,
+      email: user.email,
+      fullName: profile?.display_name ?? user.email.split('@')[0],
+      phone: profile?.phone ?? null,
+      companyName: profile?.company_name?.trim() || `${profile?.display_name ?? 'Enterprise'} Workspace`,
+      workspaceMode: 'SAMPLE_PACK',
+    });
+    mem = { org_id: provisioned.orgId, role: 'platform_admin', status: 'ACTIVE' };
+  }
 
   if (user.approval_status === 'PENDING_APPROVAL' || mem?.status === 'PENDING_APPROVAL') {
     await db.execute(

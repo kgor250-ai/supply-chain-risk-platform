@@ -94,6 +94,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
   const [regCompany, setRegCompany] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [regIncludeSamples, setRegIncludeSamples] = useState(true);
   const [showRegPassword, setShowRegPassword] = useState(false);
 
   // Forgot password state
@@ -448,6 +449,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           phone: regPhone.trim() || undefined,
           companyName: regCompany.trim() || undefined,
           password: regPassword,
+          workspaceMode: regIncludeSamples ? 'SAMPLE_PACK' : 'CLEAN',
         }),
       });
       if (res.user && !res.otpRequired) {
@@ -676,13 +678,11 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
               Sign In
             </button>
             <button type="button" className={`btn btn-sm ${mode === 'register' ? 'btn-primary' : ''}`} onClick={() => switchMode('register')}>
-              Create Account
+              Register
             </button>
-            {providers.emailOtpEnabled && (
-              <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
-                Forgot Password
-              </button>
-            )}
+            <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
+              Forgot Password
+            </button>
           </div>
 
           {/* SIGN IN: EMAIL + PASSWORD -> EMAIL OTP */}
@@ -901,14 +901,22 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   />
                 </div>
               </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={regIncludeSamples}
+                  onChange={(e) => setRegIncludeSamples(e.target.checked)}
+                />
+                <span>Include starter sample supply chain data in my isolated workspace</span>
+              </label>
               <button type="submit" className="btn btn-primary" disabled={loading}>
                 {loading
                   ? providers.emailOtpRequired
                     ? 'Sending Verification OTP...'
                     : 'Creating Account...'
                   : providers.emailOtpRequired
-                    ? 'Create Account & Verify Email'
-                    : 'Create Account & Continue'}
+                    ? 'Register & Verify Email'
+                    : 'Register & Open Dashboard'}
               </button>
             </form>
           )}
@@ -931,7 +939,18 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           )}
 
           {/* FORGOT PASSWORD & RESET */}
-          {mode === 'reset' && resetStage === 'email' && (
+          {mode === 'reset' && !providers.emailOtpEnabled && (
+            <div className="form-grid">
+              <div className="banner banner-warn">
+                Self-service email password reset is unavailable while email verification is disabled. Contact your organization administrator to reset your password or update your credentials.
+              </div>
+              <button type="button" className="btn" onClick={() => switchMode('login')}>
+                Back to Sign In
+              </button>
+            </div>
+          )}
+
+          {mode === 'reset' && providers.emailOtpEnabled && resetStage === 'email' && (
             <form onSubmit={sendResetOtp} className="form-grid">
               <div className="field">
                 <label htmlFor="reset-email">Registered Email *</label>
@@ -951,7 +970,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
             </form>
           )}
 
-          {mode === 'reset' && resetStage === 'verify' && (
+          {mode === 'reset' && providers.emailOtpEnabled && resetStage === 'verify' && (
             <form onSubmit={submitResetWithOtp} className="form-grid">
               {renderOtpInputBoxes(resetEmail, 'PASSWORD_RESET')}
               <div className="two-col">
