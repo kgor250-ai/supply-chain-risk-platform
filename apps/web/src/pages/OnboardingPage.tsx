@@ -52,7 +52,7 @@ export function OnboardingPage({
   const [inviteCode, setInviteCode] = useState('');
 
   // Step 3: Company profile
-  const [companyName, setCompanyName] = useState('');
+  const [companyName, setCompanyName] = useState(user.companyName ?? '');
   const [orgType, setOrgType] = useState('CONTRACTOR');
   const [gstin, setGstin] = useState('');
   const [registrationNumber, setRegistrationNumber] = useState('');
@@ -189,6 +189,49 @@ export function OnboardingPage({
     setSelectedInterests((prev) => (prev.includes(item) ? prev.filter((x) => x !== item) : [...prev, item]));
   };
 
+  const handleQuickStart = async (selectedMode: 'CLEAN' | 'SAMPLE_PACK') => {
+    setError(null);
+    setMsg(null);
+    setSaving(true);
+    const resolvedName = (fullName.trim() || user.displayName || user.email.split('@')[0]).slice(0, 80);
+    const resolvedCompany = (companyName.trim() || user.companyName?.trim() || `${resolvedName} Workspace`).slice(0, 100);
+    try {
+      const res = await apiRequest<{ status: string; message?: string; user?: SessionUser }>('/onboarding/submit', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...buildPayload(7),
+          personalInfo: {
+            fullName: resolvedName,
+            phone: phone.trim(),
+            jobTitle: jobTitle.trim(),
+            department: department.trim(),
+            profileImageUrl: profileImageUrl.trim(),
+          },
+          orgAction: 'CREATE',
+          companyProfile: {
+            ...buildPayload(7).companyProfile,
+            companyName: resolvedCompany,
+            orgType: 'CONTRACTOR',
+            contactPerson: resolvedName,
+            businessEmail: user.email,
+            businessPhone: phone.trim(),
+          },
+          industry: industry || 'Manufacturing',
+          workspaceMode: selectedMode,
+        }),
+      });
+      if (res.status === 'PENDING_APPROVAL') {
+        setPendingApprovalMsg(res.message ?? 'Your request is pending administrator approval.');
+      } else if (res.user) {
+        onCompleted(res.user);
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSubmit = async () => {
     setError(null);
     setMsg(null);
@@ -250,7 +293,7 @@ export function OnboardingPage({
           <div>
             <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>Enterprise Tenant Onboarding</h1>
             <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-              Verified Email: <span className="mono">{user.email}</span> · Strict multi-tenant isolation enabled
+              Signed in as <span className="mono">{user.email}</span> · Strict multi-tenant isolation enabled
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -262,6 +305,47 @@ export function OnboardingPage({
             </button>
           </div>
         </div>
+
+        {/* 1-Click Quick Setup Card so users don't have to fill all 7 steps right away */}
+        <section className="card" style={{ borderColor: 'var(--accent-primary)', background: 'var(--bg-surface)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
+            <div>
+              <span className="badge badge-teal">Quick Setup</span>
+              <h2 style={{ margin: '6px 0 4px 0', fontSize: 15 }}>Skip Detailed Form &amp; Enter Dashboard Now</h2>
+              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Launch your isolated workspace immediately using your account details, or customize all 7 steps below.
+              </p>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end', marginTop: 12 }}>
+            <div className="field" style={{ flex: '1 1 220px', minWidth: 200 }}>
+              <label htmlFor="quick-org-name">Workspace / Organization Name</label>
+              <input
+                id="quick-org-name"
+                className="input"
+                value={companyName}
+                onChange={(e) => setCompanyName(e.target.value)}
+                placeholder={`${fullName.trim() || 'My'} Workspace`}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={() => void handleQuickStart('CLEAN')}
+            >
+              {saving ? 'Launching...' : 'Quick Start (Clean Workspace)'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={saving}
+              onClick={() => void handleQuickStart('SAMPLE_PACK')}
+            >
+              {saving ? 'Generating...' : 'Quick Start (With Sample Data)'}
+            </button>
+          </div>
+        </section>
 
         <div className="card" style={{ padding: 12, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           {STEP_LABELS.map((lbl, idx) => {
