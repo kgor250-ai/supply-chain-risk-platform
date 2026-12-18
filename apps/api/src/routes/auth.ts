@@ -67,6 +67,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
   app.get('/api/v1/auth/providers', async () => ({
     googleEnabled: isGoogleOAuthConfigured(),
     emailOtpEnabled: isAnyEmailProviderConfigured(),
+    emailOtpRequired: config.requireEmailOtp,
     emailProvider: getActiveEmailProvider(),
     demoLoginEnabled: config.enableDemoLogin,
   }));
@@ -326,12 +327,13 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
       onboarding_status: string;
     }>('SELECT id, email_verified, onboarding_status FROM users WHERE LOWER(email) = ?', [email]);
 
-    if (existing && existing.email_verified === 1) {
+    if (existing && (existing.email_verified === 1 || !config.requireEmailOtp)) {
       throw new AppError(409, 'EMAIL_EXISTS', 'An account with this email already exists. Please Sign In.');
     }
 
     const now = new Date().toISOString();
     const pwHash = hashPassword(password);
+    let userId = existing?.id ?? crypto.randomUUID();
 
     if (existing && existing.email_verified === 0) {
       await db.execute(
@@ -341,12 +343,11 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
         [displayName, pwHash, phone || null, jobTitle || null, department || null, companyName || null, now, existing.id]
       );
     } else {
-      const userId = crypto.randomUUID();
       await db.execute(
         `INSERT INTO users (
-          id, email, display_name, password_hash, identity_subject, active, email_verified, is_demo,
+          id, email, display_name, password_hash, identity_subject, auth_provider, active, email_verified, is_demo,
           is_privileged, onboarding_status, approval_status, phone, job_title, department, company_name, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 1, 0, 0, 0, 'INCOMPLETE', 'ONBOARDING', ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 'LOCAL', 1, 0, 0, 0, 'INCOMPLETE', 'ONBOARDING', ?, ?, ?, ?, ?, ?)`,
         [
           userId,
           email,
@@ -361,6 +362,26 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
           now,
         ]
       );
+    }
+
+    if (!config.requireEmailOtp) {
+      const ip = req.ip ?? 'local';
+      const ua = String(req.headers['user-agent'] ?? 'web');
+      await db.execute(
+        `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, created_at)
+         VALUES (?, ?, ?, ?, 'SKIPPED', 'SKIPPED', 'PASSWORD_REGISTERED', 'SUCCESS', 'Registered via Email + Password; starting onboarding', ?, ?)`,
+        [crypto.randomUUID(), email, ip, ua, userId, now]
+      );
+      const session = await createDbSession(db, { userId, orgId: null, ipAddress: ip, userAgent: ua });
+      const ctx = await loadSessionContext(db, userId, null, session.csrfToken, session.sessionId);
+      setSessionCookie(reply, session.token);
+      reply.code(201);
+      return {
+        otpRequired: false,
+        user: ctx,
+        onboardingRequired: true,
+        message: 'Account created successfully. Continuing to organization setup.',
+      };
     }
 
     const otpMeta = await requestEmailOtp(db, {
@@ -490,6 +511,17 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
 
     if (!user.active || user.approval_status === 'SUSPENDED' || user.approval_status === 'REJECTED') {
       throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}.`);
+    }
+
+    if (!config.requireEmailOtp) {
+      return completeUserSession(db, reply, req, user, {
+        ip,
+        ua,
+        now: new Date().toISOString(),
+        mfaCode: body.mfaCode,
+        skipEmailVerifyUpdate: true,
+        loginReason: 'Signed in via Email + Password',
+      });
     }
 
     // Password is valid -> now issue Email OTP challenge and send 6-digit OTP to their email!
@@ -979,6 +1011,7 @@ async function completeUserSession(
     now: string;
     mfaCode?: string;
     skipPrivilegedMfa?: boolean;
+    skipEmailVerifyUpdate?: boolean;
     loginReason: string;
   }
 ) {
@@ -991,11 +1024,19 @@ async function completeUserSession(
     throw new AppError(403, 'ACCOUNT_SUSPENDED', `Account access is ${user.approval_status.toLowerCase()}. Contact platform administration.`);
   }
 
-  await db.execute('UPDATE users SET email_verified = 1, last_login_at = ?, updated_at = ? WHERE id = ?', [
-    meta.now,
-    meta.now,
-    user.id,
-  ]);
+  if (meta.skipEmailVerifyUpdate) {
+    await db.execute('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [
+      meta.now,
+      meta.now,
+      user.id,
+    ]);
+  } else {
+    await db.execute('UPDATE users SET email_verified = 1, last_login_at = ?, updated_at = ? WHERE id = ?', [
+      meta.now,
+      meta.now,
+      user.id,
+    ]);
+  }
 
   const mem = await db.queryOne<{ org_id: string; role: string; status: string }>(
     `SELECT org_id, role, status FROM memberships WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,

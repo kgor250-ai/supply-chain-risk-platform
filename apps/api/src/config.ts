@@ -81,6 +81,12 @@ export const config = {
   gmailRefreshToken: (process.env.GMAIL_REFRESH_TOKEN ?? '').trim(),
   gmailSenderEmail: (process.env.GMAIL_SENDER_EMAIL ?? process.env.EMAIL_FROM ?? '').trim(),
   emailProvider: (process.env.EMAIL_PROVIDER ?? 'auto').trim().toLowerCase(),
+  requireEmailOtp:
+    process.env.REQUIRE_EMAIL_OTP === 'true'
+      ? true
+      : process.env.REQUIRE_EMAIL_OTP === 'false'
+        ? false
+        : nodeEnv === 'test' || Boolean((process.env.GMAIL_REFRESH_TOKEN ?? '').trim() || (process.env.RESEND_API_KEY ?? '').trim()),
   resendApiKey: (process.env.RESEND_API_KEY ?? '').trim(),
   emailFrom: (process.env.EMAIL_FROM ?? '').trim(),
   supportEmail: (process.env.SUPPORT_EMAIL ?? 'support@apex-supplychain.example').trim(),

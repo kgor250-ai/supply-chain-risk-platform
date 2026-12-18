@@ -55,6 +55,7 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
       emailProvider: config.emailProvider,
       resendApiKey: config.resendApiKey,
       emailFrom: config.emailFrom,
+      requireEmailOtp: config.requireEmailOtp,
     };
 
     const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -435,5 +436,69 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
     expect(provJson.emailProvider).toBe('GMAIL_API');
     expect(JSON.stringify(provJson)).not.toContain('test-google-client-secret');
     expect(JSON.stringify(provJson)).not.toContain('test-refresh-token');
+  });
+
+  it('Supports direct Email + Password Register & Login into isolated Onboarding when requireEmailOtp is disabled', async () => {
+    config.requireEmailOtp = false;
+
+    const regRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        displayName: 'Gor Kishan',
+        email: 'kppgor728@gmail.com',
+        phone: '9428366754',
+        companyName: 'tender247',
+        password: 'StrongPassword#2026',
+      },
+    });
+    expect(regRes.statusCode).toBe(201);
+    const regJson = regRes.json();
+    expect(regJson.otpRequired).toBe(false);
+    expect(regJson.onboardingRequired).toBe(true);
+    expect(regJson.user.displayName).toBe('Gor Kishan');
+    expect(regJson.user.phone).toBe('9428366754');
+    expect(regJson.user.companyName).toBe('tender247');
+    expect(regJson.user.orgId).toBe('');
+
+    const cookie = cookiePair(regRes.headers['set-cookie'], 'sc_session');
+    expect(cookie).toBeTruthy();
+
+    // Duplicate registration blocked (409)
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        displayName: 'Attacker',
+        email: 'kppgor728@gmail.com',
+        password: 'AnotherPassword123',
+      },
+    });
+    expect(dupRes.statusCode).toBe(409);
+
+    // Logout & sign back in directly with Email + Password
+    const logoutRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: { cookie, 'x-csrf-token': regJson.user.csrfToken },
+      payload: {},
+    });
+    expect(logoutRes.statusCode).toBe(200);
+
+    const badPwRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'kppgor728@gmail.com', password: 'WrongPassword!' },
+    });
+    expect(badPwRes.statusCode).toBe(401);
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'kppgor728@gmail.com', password: 'StrongPassword#2026' },
+    });
+    expect(loginRes.statusCode).toBe(200);
+    expect(loginRes.json().user.displayName).toBe('Gor Kishan');
+    expect(loginRes.json().user.phone).toBe('9428366754');
   });
 });

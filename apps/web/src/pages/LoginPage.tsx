@@ -5,6 +5,7 @@ import { ErrorBanner } from '../components/StateViews';
 interface AuthProvidersInfo {
   googleEnabled: boolean;
   emailOtpEnabled: boolean;
+  emailOtpRequired?: boolean;
   emailProvider: 'GMAIL_API' | 'RESEND' | 'NONE';
   demoLoginEnabled: boolean;
 }
@@ -116,6 +117,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
   const [providers, setProviders] = useState<AuthProvidersInfo>({
     googleEnabled: false,
     emailOtpEnabled: false,
+    emailOtpRequired: false,
     emailProvider: 'NONE',
     demoLoginEnabled: false,
   });
@@ -432,10 +434,12 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
     setLoading(true);
     try {
       const res = await apiRequest<{
-        email: string;
-        expiresInSeconds: number;
-        resendCooldownSeconds: number;
-        message: string;
+        otpRequired?: boolean;
+        user?: SessionUser;
+        email?: string;
+        expiresInSeconds?: number;
+        resendCooldownSeconds?: number;
+        message?: string;
       }>('/auth/register', {
         method: 'POST',
         body: JSON.stringify({
@@ -446,10 +450,14 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           password: regPassword,
         }),
       });
-      setRegEmail(res.email);
+      if (res.user && !res.otpRequired) {
+        onSuccess(res.user);
+        return;
+      }
+      setRegEmail(res.email ?? regEmail.trim().toLowerCase());
       setRegStage('otp');
-      resetOtpBoxes(res.expiresInSeconds, res.resendCooldownSeconds);
-      setInfoMsg(res.message);
+      resetOtpBoxes(res.expiresInSeconds ?? 300, res.resendCooldownSeconds ?? 60);
+      setInfoMsg(res.message ?? 'Verification code sent to your email.');
     } catch (err) {
       setError(sanitizePublicAuthError(err, 'Unable to complete account registration right now.'));
     } finally {
@@ -629,8 +637,8 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           <ErrorBanner error={error} />
           {infoMsg && <div className="banner banner-ok">{infoMsg}</div>}
 
-          {/* Primary SSO: Continue with Google */}
-          {mode !== 'reset' && loginStage !== 'mfa' && loginStage !== 'otp' && regStage !== 'otp' && (
+          {/* Primary SSO: Continue with Google (shown when configured) */}
+          {providers.googleEnabled && mode !== 'reset' && loginStage !== 'mfa' && loginStage !== 'otp' && regStage !== 'otp' && (
             <>
               <button
                 type="button"
@@ -646,7 +654,6 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                   background: '#ffffff',
                   color: '#0f172a',
                   borderColor: 'var(--border-strong)',
-                  opacity: providers.googleEnabled ? 1 : 0.72,
                 }}
               >
                 <GoogleLogoSvg />
@@ -671,9 +678,11 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
             <button type="button" className={`btn btn-sm ${mode === 'register' ? 'btn-primary' : ''}`} onClick={() => switchMode('register')}>
               Create Account
             </button>
-            <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
-              Forgot Password
-            </button>
+            {providers.emailOtpEnabled && (
+              <button type="button" className={`btn btn-sm ${mode === 'reset' ? 'btn-primary' : ''}`} onClick={() => switchMode('reset')}>
+                Forgot Password
+              </button>
+            )}
           </div>
 
           {/* SIGN IN: EMAIL + PASSWORD -> EMAIL OTP */}
@@ -726,26 +735,30 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                     <EyeToggleIcon visible={showPassword} />
                   </button>
                 </div>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  A 6-digit verification code will be sent to your inbox after password check.
-                </span>
+                {providers.emailOtpRequired && (
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    A 6-digit verification code will be sent to your inbox after password check.
+                  </span>
+                )}
               </div>
 
               <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? 'Verifying & Sending OTP...' : 'Sign In'}
+                {loading ? (providers.emailOtpRequired ? 'Verifying & Sending OTP...' : 'Signing In...') : 'Sign In'}
               </button>
 
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setError(null);
-                  setInfoMsg(null);
-                  setLoginStage('otp_only_email');
-                }}
-              >
-                Sign In with Email OTP (No Password)
-              </button>
+              {providers.emailOtpEnabled && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setError(null);
+                    setInfoMsg(null);
+                    setLoginStage('otp_only_email');
+                  }}
+                >
+                  Sign In with Email OTP (No Password)
+                </button>
+              )}
             </form>
           )}
 
@@ -889,7 +902,13 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
                 </div>
               </div>
               <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? 'Sending Verification OTP...' : 'Create Account & Verify Email'}
+                {loading
+                  ? providers.emailOtpRequired
+                    ? 'Sending Verification OTP...'
+                    : 'Creating Account...'
+                  : providers.emailOtpRequired
+                    ? 'Create Account & Verify Email'
+                    : 'Create Account & Continue'}
               </button>
             </form>
           )}
@@ -979,7 +998,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (user: SessionUser) => voi
           )}
 
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <span>Single-use OTP expires in 5 min</span>
+            <span>{providers.emailOtpRequired ? 'Single-use OTP expires in 5 min' : 'Encrypted scrypt password & session security'}</span>
             <span>Organization-isolated RBAC</span>
           </div>
         </div>
