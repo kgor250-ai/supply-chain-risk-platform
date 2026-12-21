@@ -120,10 +120,14 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    const fallbackMsg =
+      res.status >= 500
+        ? `Server error (HTTP ${res.status}). Please retry in a moment.`
+        : res.statusText || `Request failed (HTTP ${res.status}).`;
     throw new ApiError(
       res.status,
       String(parsed.code ?? 'HTTP_ERROR'),
-      String(parsed.message ?? res.statusText),
+      String(parsed.message ?? fallbackMsg),
       (parsed.fieldErrors as Record<string, string> | null) ?? null,
       parsed.requestId as string | undefined
     );

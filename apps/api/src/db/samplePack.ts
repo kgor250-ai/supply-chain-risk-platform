@@ -78,6 +78,27 @@ const INDUSTRY_CATALOGS: Record<
   },
 };
 
+async function batchInsert(
+  tx: DbClient,
+  table: string,
+  columns: string[],
+  rows: unknown[][],
+  onConflictDoNothing = false
+): Promise<void> {
+  if (rows.length === 0) return;
+  const rowPlaceholder = `(${columns.map(() => '?').join(', ')})`;
+  const CHUNK_SIZE = 100;
+  for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
+    const chunk = rows.slice(start, start + CHUNK_SIZE);
+    const placeholders = chunk.map(() => rowPlaceholder).join(', ');
+    const params = chunk.flat();
+    await tx.execute(
+      `INSERT INTO ${table} (${columns.join(', ')}) VALUES ${placeholders}${onConflictDoNothing ? ' ON CONFLICT DO NOTHING' : ''}`,
+      params
+    );
+  }
+}
+
 export async function generateIndustrySamplePack(
   db: DbClient,
   orgId: string,
@@ -140,6 +161,7 @@ export async function generateIndustrySamplePack(
 
     // 1. 25 Suppliers (is_sample = 1)
     const supplierIds: string[] = [];
+    const supplierRows: unknown[][] = [];
     const qualPool = ['QUALIFIED', 'QUALIFIED', 'QUALIFIED', 'CONDITIONAL', 'PENDING_AUDIT'];
     for (let i = 1; i <= 25; i++) {
       const sid = crypto.randomUUID();
@@ -147,118 +169,237 @@ export async function generateIndustrySamplePack(
       const qual = qualPool[(i - 1) % qualPool.length];
       const otif = qual === 'PENDING_AUDIT' ? null : Number((78 + ((i * 7) % 20)).toFixed(1));
       const qrate = qual === 'PENDING_AUDIT' ? null : Number((94 + ((i * 3) % 6)).toFixed(1));
-      await tx.execute(
-        `INSERT INTO suppliers (
-          id, org_id, supplier_code, name, qualification_status, lead_time_days, capacity_per_week,
-          otif_score, quality_rate, sample_size, scorecard_period, active, is_sample, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Sample Pack 90d', 1, 1, ?, ?)`,
-        [
-          sid,
-          orgId,
-          `SMP-${catalog.prefix}-S${String(i).padStart(2, '0')}`,
-          `[SAMPLE] ${catalog.supplierPrefix} #${i}`,
-          qual,
-          3 + (i % 9),
-          150 + i * 15,
-          otif,
-          qrate,
-          qual === 'PENDING_AUDIT' ? 0 : 10 + i,
-          now,
-          now,
-        ]
-      );
+      supplierRows.push([
+        sid,
+        orgId,
+        `SMP-${catalog.prefix}-S${String(i).padStart(2, '0')}`,
+        `[SAMPLE] ${catalog.supplierPrefix} #${i}`,
+        qual,
+        3 + (i % 9),
+        150 + i * 15,
+        otif,
+        qrate,
+        qual === 'PENDING_AUDIT' ? 0 : 10 + i,
+        'Sample Pack 90d',
+        1,
+        1,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'suppliers',
+      [
+        'id',
+        'org_id',
+        'supplier_code',
+        'name',
+        'qualification_status',
+        'lead_time_days',
+        'capacity_per_week',
+        'otif_score',
+        'quality_rate',
+        'sample_size',
+        'scorecard_period',
+        'active',
+        'is_sample',
+        'created_at',
+        'updated_at',
+      ],
+      supplierRows
+    );
 
     // 2. 15 Contractors / Partner Companies (is_sample = 1)
     const companyIds: string[] = [];
+    const companyRows: unknown[][] = [];
     const verStatuses = ['Verified', 'Verified', 'Verified', 'Under Review', 'Pending'];
     for (let i = 1; i <= 15; i++) {
       const cid = crypto.randomUUID();
       companyIds.push(cid);
-      await tx.execute(
-        `INSERT INTO companies (
-          id, org_id, name, org_type, gstin, registration_number, contact_person, email, phone,
-          registered_address, state, city, pin_code, verification_status, verification_notes, is_sample, created_at, updated_at
-        ) VALUES (?, ?, ?, 'CONTRACTOR', ?, ?, ?, ?, ?, ?, 'Karnataka', 'Bengaluru', '560058', ?, 'Industry Sample Pack record', 1, ?, ?)`,
-        [
-          cid,
-          orgId,
-          `[SAMPLE] ${catalog.contractorPrefix} ${i}`,
-          `29AADCS${String(1000 + i)}K1Z${i % 9}`,
-          `REG-${tag}-${String(i).padStart(3, '0')}`,
-          `Sample Coordinator ${i}`,
-          `sample.contractor${i}@example.invalid`,
-          `+91-80-4000${String(1000 + i)}`,
-          `Sector ${i}, Industrial Estate`,
-          verStatuses[(i - 1) % verStatuses.length],
-          now,
-          now,
-        ]
-      );
+      companyRows.push([
+        cid,
+        orgId,
+        `[SAMPLE] ${catalog.contractorPrefix} ${i}`,
+        'CONTRACTOR',
+        `29AADCS${String(1000 + i)}K1Z${i % 9}`,
+        `REG-${tag}-${String(i).padStart(3, '0')}`,
+        `Sample Coordinator ${i}`,
+        `sample.contractor${i}@example.invalid`,
+        `+91-80-4000${String(1000 + i)}`,
+        `Sector ${i}, Industrial Estate`,
+        'Karnataka',
+        'Bengaluru',
+        '560058',
+        verStatuses[(i - 1) % verStatuses.length],
+        'Industry Sample Pack record',
+        1,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'companies',
+      [
+        'id',
+        'org_id',
+        'name',
+        'org_type',
+        'gstin',
+        'registration_number',
+        'contact_person',
+        'email',
+        'phone',
+        'registered_address',
+        'state',
+        'city',
+        'pin_code',
+        'verification_status',
+        'verification_notes',
+        'is_sample',
+        'created_at',
+        'updated_at',
+      ],
+      companyRows
+    );
 
-    // 3. 50 Products / Materials (is_sample = 1) + Supplier Items
+    // 3. 50 Products / Materials (is_sample = 1) + 100 Supplier Items
     const productIds: string[] = [];
+    const productRows: unknown[][] = [];
+    const supplierItemRows: unknown[][] = [];
     for (let i = 1; i <= 50; i++) {
       const pid = crypto.randomUUID();
       productIds.push(pid);
       const cat = catalog.categories[(i - 1) % catalog.categories.length];
       const baseName = catalog.itemBase[(i - 1) % catalog.itemBase.length];
       const unitCost = 450 + i * 175;
-      await tx.execute(
-        `INSERT INTO products (id, org_id, sku, name, category, base_uom, unit_cost, currency, safety_stock_default, active, is_sample, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'EA', ?, 'INR', ?, 1, 1, ?, ?)`,
-        [
-          pid,
-          orgId,
-          `SMP-${catalog.prefix}-${String(i).padStart(3, '0')}`,
-          `[SAMPLE] ${baseName} Spec-${i}`,
-          cat,
-          unitCost,
-          15 + (i % 25),
-          now,
-          now,
-        ]
-      );
+      productRows.push([
+        pid,
+        orgId,
+        `SMP-${catalog.prefix}-${String(i).padStart(3, '0')}`,
+        `[SAMPLE] ${baseName} Spec-${i}`,
+        cat,
+        'EA',
+        unitCost,
+        'INR',
+        15 + (i % 25),
+        1,
+        1,
+        now,
+        now,
+      ]);
 
-      // Link two suppliers for recommendation richness
       const supA = supplierIds[(i - 1) % supplierIds.length];
       const supB = supplierIds[(i + 2) % supplierIds.length];
-      await tx.execute(
-        `INSERT INTO supplier_items (id, org_id, supplier_id, product_id, unit_price, currency, moq, pack_size, lead_days, capacity_units, valid_until, approved_flag, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'INR', 10, 5, 4, 250, '2027-12-31', 1, 1, ?, ?)`,
-        [crypto.randomUUID(), orgId, supA, pid, unitCost, now, now]
-      );
-      await tx.execute(
-        `INSERT INTO supplier_items (id, org_id, supplier_id, product_id, unit_price, currency, moq, pack_size, lead_days, capacity_units, valid_until, approved_flag, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'INR', 20, 10, 6, 300, '2027-12-31', 1, 1, ?, ?)`,
-        [crypto.randomUUID(), orgId, supB, pid, Math.round(unitCost * 1.08), now, now]
-      );
+      supplierItemRows.push([
+        crypto.randomUUID(),
+        orgId,
+        supA,
+        pid,
+        unitCost,
+        'INR',
+        10,
+        5,
+        4,
+        250,
+        '2027-12-31',
+        1,
+        1,
+        now,
+        now,
+      ]);
+      supplierItemRows.push([
+        crypto.randomUUID(),
+        orgId,
+        supB,
+        pid,
+        Math.round(unitCost * 1.08),
+        'INR',
+        20,
+        10,
+        6,
+        300,
+        '2027-12-31',
+        1,
+        1,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'products',
+      [
+        'id',
+        'org_id',
+        'sku',
+        'name',
+        'category',
+        'base_uom',
+        'unit_cost',
+        'currency',
+        'safety_stock_default',
+        'active',
+        'is_sample',
+        'created_at',
+        'updated_at',
+      ],
+      productRows
+    );
+    await batchInsert(
+      tx,
+      'supplier_items',
+      [
+        'id',
+        'org_id',
+        'supplier_id',
+        'product_id',
+        'unit_price',
+        'currency',
+        'moq',
+        'pack_size',
+        'lead_days',
+        'capacity_units',
+        'valid_until',
+        'approved_flag',
+        'version',
+        'created_at',
+        'updated_at',
+      ],
+      supplierItemRows
+    );
 
     // 4. 5 Warehouses (is_sample = 1)
+    const warehouseRows: unknown[][] = [];
     for (let i = 1; i <= 5; i++) {
       const siteId = activeSites[(i - 1) % activeSites.length];
-      await tx.execute(
-        `INSERT INTO warehouses (id, org_id, site_id, code, name, location, capacity_units, used_units, uom, manager_name, active, is_sample, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EA', ?, 1, 1, ?)`,
-        [
-          crypto.randomUUID(),
-          orgId,
-          siteId,
-          `SMP-WH-${i}`,
-          `[SAMPLE] ${industry} Warehouse Zone ${i}`,
-          i % 2 === 0 ? 'Pune Chakan Logistics Hub' : 'Bengaluru Peenya Industrial Park',
-          800 + i * 100,
-          420 + i * 65,
-          `Warehouse Lead ${i}`,
-          now,
-        ]
-      );
+      warehouseRows.push([
+        crypto.randomUUID(),
+        orgId,
+        siteId,
+        `SMP-WH-${i}`,
+        `[SAMPLE] ${industry} Warehouse Zone ${i}`,
+        i % 2 === 0 ? 'Pune Chakan Logistics Hub' : 'Bengaluru Peenya Industrial Park',
+        800 + i * 100,
+        420 + i * 65,
+        'EA',
+        `Warehouse Lead ${i}`,
+        1,
+        1,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'warehouses',
+      ['id', 'org_id', 'site_id', 'code', 'name', 'location', 'capacity_units', 'used_units', 'uom', 'manager_name', 'active', 'is_sample', 'created_at'],
+      warehouseRows
+    );
 
     // 5. 100 Inventory Balances (50 SKUs x 2 sites)
     let invCount = 0;
+    const stockRows: unknown[][] = [];
     for (let sIdx = 0; sIdx < 2; sIdx++) {
       const siteId = activeSites[sIdx % activeSites.length];
       for (let pIdx = 0; pIdx < 50; pIdx++) {
@@ -267,58 +408,67 @@ export async function generateIndustrySamplePack(
         const reserved = sIdx === 0 && pIdx < 8 ? 4 : 5;
         const inbound = pIdx % 3 === 0 ? 30 : 0;
         const safety = 20 + (pIdx % 15);
-        await tx.execute(
-          `INSERT INTO stock_balances (id, org_id, site_id, product_id, usable_qty, reserved_qty, quarantined_qty, inbound_qty, safety_stock_qty, protected_min_qty, as_of, updated_at, is_sample)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-           ON CONFLICT DO NOTHING`,
-          [
-            crypto.randomUUID(),
-            orgId,
-            siteId,
-            pid,
-            usable,
-            reserved,
-            pIdx % 10 === 0 ? 2 : 0,
-            inbound,
-            safety,
-            Math.max(10, safety - 5),
-            now,
-            now,
-          ]
-        );
+        stockRows.push([
+          crypto.randomUUID(),
+          orgId,
+          siteId,
+          pid,
+          usable,
+          reserved,
+          pIdx % 10 === 0 ? 2 : 0,
+          inbound,
+          safety,
+          Math.max(10, safety - 5),
+          now,
+          now,
+          1,
+        ]);
         invCount++;
       }
     }
+    await batchInsert(
+      tx,
+      'stock_balances',
+      ['id', 'org_id', 'site_id', 'product_id', 'usable_qty', 'reserved_qty', 'quarantined_qty', 'inbound_qty', 'safety_stock_qty', 'protected_min_qty', 'as_of', 'updated_at', 'is_sample'],
+      stockRows,
+      true
+    );
 
     // 6. 10 Projects (is_sample = 1)
     const projectIds: string[] = [];
+    const projectRows: unknown[][] = [];
     for (let i = 1; i <= 10; i++) {
       const prjId = crypto.randomUUID();
       projectIds.push(prjId);
-      await tx.execute(
-        `INSERT INTO projects (id, org_id, company_id, site_id, code, name, government_dept, budget_inr, start_date, end_date, status, location, is_sample, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        [
-          prjId,
-          orgId,
-          companyIds[(i - 1) % companyIds.length],
-          activeSites[(i - 1) % activeSites.length],
-          `SMP-PRJ-${String(i).padStart(2, '0')}`,
-          `[SAMPLE] ${industry} Program Workstream #${i}`,
-          industry === 'Government and Public Sector' ? 'Public Works Nodal Authority' : `${industry} PMO`,
-          5000000 + i * 2500000,
-          isoDay(-30),
-          isoDay(150),
-          i <= 3 ? 'AT_RISK' : 'ACTIVE',
-          i % 2 === 0 ? 'Pune, Maharashtra' : 'Bengaluru, Karnataka',
-          now,
-          now,
-        ]
-      );
+      projectRows.push([
+        prjId,
+        orgId,
+        companyIds[(i - 1) % companyIds.length],
+        activeSites[(i - 1) % activeSites.length],
+        `SMP-PRJ-${String(i).padStart(2, '0')}`,
+        `[SAMPLE] ${industry} Program Workstream #${i}`,
+        industry === 'Government and Public Sector' ? 'Public Works Nodal Authority' : `${industry} PMO`,
+        5000000 + i * 2500000,
+        isoDay(-30),
+        isoDay(150),
+        i <= 3 ? 'AT_RISK' : 'ACTIVE',
+        i % 2 === 0 ? 'Pune, Maharashtra' : 'Bengaluru, Karnataka',
+        1,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'projects',
+      ['id', 'org_id', 'company_id', 'site_id', 'code', 'name', 'government_dept', 'budget_inr', 'start_date', 'end_date', 'status', 'location', 'is_sample', 'created_at', 'updated_at'],
+      projectRows
+    );
 
     // 7. 30 Purchase Orders + Lines (is_sample = 1)
     const poIds: string[] = [];
+    const poRows: unknown[][] = [];
+    const poLineRows: unknown[][] = [];
     const poStatuses = ['Issued', 'Acknowledged', 'Partially Received', 'Received', 'Draft'];
     for (let i = 1; i <= 30; i++) {
       const poId = crypto.randomUUID();
@@ -336,88 +486,113 @@ export async function generateIndustrySamplePack(
       const due = isoDay((i % 12) - 4);
       const receivedAccepted = status === 'Received' ? qty : status === 'Partially Received' ? Math.floor(qty / 2) : 0;
 
-      await tx.execute(
-        `INSERT INTO purchase_orders (
-          id, org_id, site_id, supplier_id, project_id, po_number, status, ordered_at, currency,
-          gst_rate, subtotal_amount, gst_amount, total_amount, source_ref, revision, notes, is_sample, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', 18, ?, ?, ?, ?, 1, 'Industry Sample Pack PO', 1, ?, ?, ?)`,
-        [
-          poId,
-          orgId,
-          siteId,
-          supId,
-          prjId,
-          `SMP-PO-${tag}-${String(i).padStart(3, '0')}`,
-          status,
-          now,
-          subtotal,
-          gstAmount,
-          total,
-          `SAMPLE:${tag}:${i}`,
-          actorId,
-          now,
-          now,
-        ]
-      );
+      poRows.push([
+        poId,
+        orgId,
+        siteId,
+        supId,
+        prjId,
+        `SMP-PO-${tag}-${String(i).padStart(3, '0')}`,
+        status,
+        now,
+        'INR',
+        18,
+        subtotal,
+        gstAmount,
+        total,
+        `SAMPLE:${tag}:${i}`,
+        1,
+        'Industry Sample Pack PO',
+        1,
+        actorId,
+        now,
+        now,
+      ]);
 
-      await tx.execute(
-        `INSERT INTO purchase_order_lines (
-          id, org_id, po_id, line_no, product_id, ordered_qty, received_accepted_qty, received_quarantined_qty,
-          cancelled_qty, unit_cost, due_date, original_due_date, promised_date, completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, 1, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          orgId,
-          poId,
-          prodId,
-          qty,
-          receivedAccepted,
-          cost,
-          due,
-          due,
-          due,
-          status === 'Received' ? now : null,
-          now,
-          now,
-        ]
-      );
+      poLineRows.push([
+        crypto.randomUUID(),
+        orgId,
+        poId,
+        1,
+        prodId,
+        qty,
+        receivedAccepted,
+        0,
+        0,
+        cost,
+        due,
+        due,
+        due,
+        status === 'Received' ? now : null,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'purchase_orders',
+      ['id', 'org_id', 'site_id', 'supplier_id', 'project_id', 'po_number', 'status', 'ordered_at', 'currency', 'gst_rate', 'subtotal_amount', 'gst_amount', 'total_amount', 'source_ref', 'revision', 'notes', 'is_sample', 'created_by', 'created_at', 'updated_at'],
+      poRows
+    );
+    await batchInsert(
+      tx,
+      'purchase_order_lines',
+      ['id', 'org_id', 'po_id', 'line_no', 'product_id', 'ordered_qty', 'received_accepted_qty', 'received_quarantined_qty', 'cancelled_qty', 'unit_cost', 'due_date', 'original_due_date', 'promised_date', 'completed_at', 'created_at', 'updated_at'],
+      poLineRows
+    );
 
     // 8. 20 Shipments (is_sample = 1)
+    const shipmentRows: unknown[][] = [];
+    const shipmentEventRows: unknown[][] = [];
     const shpStatuses = ['In Transit', 'Dispatched', 'Planned', 'Delivered'];
     for (let i = 1; i <= 20; i++) {
       const shpId = crypto.randomUUID();
       const poId = poIds[(i - 1) % poIds.length];
       const siteId = activeSites[(i - 1) % activeSites.length];
       const st = shpStatuses[(i - 1) % shpStatuses.length];
-      await tx.execute(
-        `INSERT INTO shipments (
-          id, org_id, site_id, po_id, project_id, carrier, tracking_ref, eta, status, last_milestone_at, freight_cost_inr, is_sample, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        [
-          shpId,
-          orgId,
-          siteId,
-          poId,
-          projectIds[(i - 1) % projectIds.length],
-          i % 2 === 0 ? 'BlueDart Freight' : 'Safexpress Cargo',
-          `SMP-SHP-${tag}-${String(i).padStart(3, '0')}`,
-          `${isoDay(i % 7)}T12:00:00Z`,
-          st,
-          now,
-          12000 + i * 750,
-          now,
-          now,
-        ]
-      );
-      await tx.execute(
-        `INSERT INTO shipment_events (id, org_id, shipment_id, event_type, event_time, ingested_at, source_key, location, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'Regional Logistics Hub', 'Industry Sample Pack milestone')`,
-        [crypto.randomUUID(), orgId, shpId, st, now, now, `smp:shp:${shpId}:0`]
-      );
+      shipmentRows.push([
+        shpId,
+        orgId,
+        siteId,
+        poId,
+        projectIds[(i - 1) % projectIds.length],
+        i % 2 === 0 ? 'BlueDart Freight' : 'Safexpress Cargo',
+        `SMP-SHP-${tag}-${String(i).padStart(3, '0')}`,
+        `${isoDay(i % 7)}T12:00:00Z`,
+        st,
+        now,
+        12000 + i * 750,
+        1,
+        now,
+        now,
+      ]);
+      shipmentEventRows.push([
+        crypto.randomUUID(),
+        orgId,
+        shpId,
+        st,
+        now,
+        now,
+        `smp:shp:${shpId}:0`,
+        'Regional Logistics Hub',
+        'Industry Sample Pack milestone',
+      ]);
     }
+    await batchInsert(
+      tx,
+      'shipments',
+      ['id', 'org_id', 'site_id', 'po_id', 'project_id', 'carrier', 'tracking_ref', 'eta', 'status', 'last_milestone_at', 'freight_cost_inr', 'is_sample', 'created_at', 'updated_at'],
+      shipmentRows
+    );
+    await batchInsert(
+      tx,
+      'shipment_events',
+      ['id', 'org_id', 'shipment_id', 'event_type', 'event_time', 'ingested_at', 'source_key', 'location', 'notes'],
+      shipmentEventRows
+    );
 
     // 9. 15 Risk Assessments / Exceptions (is_sample = 1)
+    const exceptionRows: unknown[][] = [];
     const excTypes = ['STOCK_SHORTAGE', 'LATE_ORDER', 'LOW_STOCK', 'SHIPMENT_DWELL', 'SUPPLIER_HIGH_RISK'];
     const sevCycle = ['Critical', 'High', 'High', 'Medium', 'Medium'];
     for (let i = 1; i <= 15; i++) {
@@ -426,74 +601,96 @@ export async function generateIndustrySamplePack(
       const prodId = productIds[(i - 1) % productIds.length];
       const excType = excTypes[(i - 1) % excTypes.length];
       const sev = sevCycle[(i - 1) % sevCycle.length];
-      await tx.execute(
-        `INSERT INTO exceptions (
-          id, org_id, site_id, exception_type, subject_type, subject_id, product_id, dedupe_key,
-          severity, status, owner_id, title, summary, consequence, calculation_detail, recommended_action,
-          risk_score, shortage_qty, projected_supply, projected_demand, detection_method, model_version, revision,
-          first_seen, last_seen, first_impact_at, evidence_json, is_sample, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'product', ?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SAMPLE_PACK_BASELINE', 'rules-v3.0', 1, ?, ?, ?, ?, 1, ?, ?)`,
-        [
-          excId,
-          orgId,
-          siteId,
-          excType,
-          prodId,
-          prodId,
-          `SMP:${orgId}:${excType}:${i}`,
-          sev,
-          actorId,
-          `[SAMPLE] ${excType.replace(/_/g, ' ')} on SMP-${catalog.prefix}-${String(i).padStart(3, '0')}`,
-          `Simulated ${industry} baseline risk case #${i} generated for your starter workspace evaluation.`,
-          'Sample risk assessment; resolve or remove sample pack before production go-live.',
-          `sample_baseline_${excType.toLowerCase()}_check(${i})`,
-          'Compare transfer / alternate supplier recovery options.',
-          92 - i * 2,
-          i <= 8 ? 20 + i * 2 : 0,
-          i <= 8 ? 40 : 60,
-          i <= 8 ? 60 + i * 2 : 50,
-          now,
-          now,
-          now,
-          JSON.stringify({ sampleBatchId: batchId, industry, index: i, label: 'DEMO_SAMPLE_PACK' }),
-          now,
-          now,
-        ]
-      );
+      exceptionRows.push([
+        excId,
+        orgId,
+        siteId,
+        excType,
+        'product',
+        prodId,
+        prodId,
+        `SMP:${orgId}:${excType}:${i}`,
+        sev,
+        'Open',
+        actorId,
+        `[SAMPLE] ${excType.replace(/_/g, ' ')} on SMP-${catalog.prefix}-${String(i).padStart(3, '0')}`,
+        `Simulated ${industry} baseline risk case #${i} generated for your starter workspace evaluation.`,
+        'Sample risk assessment; resolve or remove sample pack before production go-live.',
+        `sample_baseline_${excType.toLowerCase()}_check(${i})`,
+        'Compare transfer / alternate supplier recovery options.',
+        92 - i * 2,
+        i <= 8 ? 20 + i * 2 : 0,
+        i <= 8 ? 40 : 60,
+        i <= 8 ? 60 + i * 2 : 50,
+        'SAMPLE_PACK_BASELINE',
+        'rules-v3.0',
+        1,
+        now,
+        now,
+        now,
+        JSON.stringify({ sampleBatchId: batchId, industry, index: i, label: 'DEMO_SAMPLE_PACK' }),
+        1,
+        now,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'exceptions',
+      ['id', 'org_id', 'site_id', 'exception_type', 'subject_type', 'subject_id', 'product_id', 'dedupe_key', 'severity', 'status', 'owner_id', 'title', 'summary', 'consequence', 'calculation_detail', 'recommended_action', 'risk_score', 'shortage_qty', 'projected_supply', 'projected_demand', 'detection_method', 'model_version', 'revision', 'first_seen', 'last_seen', 'first_impact_at', 'evidence_json', 'is_sample', 'created_at', 'updated_at'],
+      exceptionRows
+    );
 
     // 10. 20 Notifications
+    const notifRows: unknown[][] = [];
     for (let i = 1; i <= 20; i++) {
-      await tx.execute(
-        `INSERT INTO notifications (id, org_id, user_id, site_id, notification_type, title, body, link_path, dedupe_key, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '/exceptions', ?, ?)
-         ON CONFLICT DO NOTHING`,
-        [
-          crypto.randomUUID(),
-          orgId,
-          actorId,
-          activeSites[(i - 1) % activeSites.length],
-          i <= 5 ? 'CRITICAL_EXCEPTION' : 'SAMPLE_PACK_INFO',
-          `[SAMPLE] ${industry} Alert #${i}`,
-          `Sample starter pack item #${i}. You can remove sample data anytime from Organization Settings.`,
-          `smp:${orgId}:notif:${i}`,
-          now,
-        ]
-      );
+      notifRows.push([
+        crypto.randomUUID(),
+        orgId,
+        actorId,
+        activeSites[(i - 1) % activeSites.length],
+        i <= 5 ? 'CRITICAL_EXCEPTION' : 'SAMPLE_PACK_INFO',
+        `[SAMPLE] ${industry} Alert #${i}`,
+        `Sample starter pack item #${i}. You can remove sample data anytime from Organization Settings.`,
+        '/exceptions',
+        `smp:${orgId}:notif:${i}`,
+        now,
+      ]);
     }
+    await batchInsert(
+      tx,
+      'notifications',
+      ['id', 'org_id', 'user_id', 'site_id', 'notification_type', 'title', 'body', 'link_path', 'dedupe_key', 'created_at'],
+      notifRows,
+      true
+    );
 
     // 11. Historical demand observations for first 5 sample SKUs so demand planning renders charts immediately
+    const demandRows: unknown[][] = [];
     for (let pIdx = 0; pIdx < 5; pIdx++) {
       const pid = productIds[pIdx];
       for (let d = 30; d >= 1; d--) {
-        await tx.execute(
-          `INSERT INTO demand_observations (id, org_id, site_id, product_id, period_start, quantity, committed_flag, stockout_flag, source_key, as_of)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-           ON CONFLICT DO NOTHING`,
-          [crypto.randomUUID(), orgId, primarySite, pid, isoDay(-d), 14 + ((d + pIdx) % 9), `smp:${orgId}:dem:${pIdx}:${d}`, now]
-        );
+        demandRows.push([
+          crypto.randomUUID(),
+          orgId,
+          primarySite,
+          pid,
+          isoDay(-d),
+          14 + ((d + pIdx) % 9),
+          0,
+          0,
+          `smp:${orgId}:dem:${pIdx}:${d}`,
+          now,
+        ]);
       }
     }
+    await batchInsert(
+      tx,
+      'demand_observations',
+      ['id', 'org_id', 'site_id', 'product_id', 'period_start', 'quantity', 'committed_flag', 'stockout_flag', 'source_key', 'as_of'],
+      demandRows,
+      true
+    );
 
     const counts = {
       suppliers: 25,
