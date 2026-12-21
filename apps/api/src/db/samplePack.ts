@@ -371,11 +371,14 @@ export async function generateIndustrySamplePack(
     );
 
     // 4. 5 Warehouses (is_sample = 1)
+    const warehouseIds: string[] = [];
     const warehouseRows: unknown[][] = [];
     for (let i = 1; i <= 5; i++) {
+      const whId = crypto.randomUUID();
+      warehouseIds.push(whId);
       const siteId = activeSites[(i - 1) % activeSites.length];
       warehouseRows.push([
-        crypto.randomUUID(),
+        whId,
         orgId,
         siteId,
         `SMP-WH-${i}`,
@@ -592,11 +595,13 @@ export async function generateIndustrySamplePack(
     );
 
     // 9. 15 Risk Assessments / Exceptions (is_sample = 1)
+    const exceptionIds: string[] = [];
     const exceptionRows: unknown[][] = [];
     const excTypes = ['STOCK_SHORTAGE', 'LATE_ORDER', 'LOW_STOCK', 'SHIPMENT_DWELL', 'SUPPLIER_HIGH_RISK'];
     const sevCycle = ['Critical', 'High', 'High', 'Medium', 'Medium'];
     for (let i = 1; i <= 15; i++) {
       const excId = crypto.randomUUID();
+      exceptionIds.push(excId);
       const siteId = activeSites[(i - 1) % activeSites.length];
       const prodId = productIds[(i - 1) % productIds.length];
       const excType = excTypes[(i - 1) % excTypes.length];
@@ -692,6 +697,222 @@ export async function generateIndustrySamplePack(
       true
     );
 
+    // 12. Source Data Freshness Feeds (Dashboard source health)
+    const feedDefs = [
+      ['ERP_PO', 'ERP Procurement Sync', 'SAP / REST Ingestion'],
+      ['WMS_STOCK', 'Warehouse Stock Balances', 'WMS Edge Sync'],
+      ['TMS_EVENTS', 'Shipment Tracking Feed', 'Carrier Webhook'],
+      ['DEMAND_OBS', 'Daily Consumption & Demand Feed', 'Demand Historian'],
+    ];
+    const sourceFeedRows = feedDefs.map(([code, title, sys]) => [
+      crypto.randomUUID(),
+      orgId,
+      primarySite,
+      `SMP-${code}-${tag}`,
+      title,
+      sys,
+      now,
+      now,
+      24,
+      'FRESH',
+    ]);
+    await batchInsert(
+      tx,
+      'source_feeds',
+      ['id', 'org_id', 'site_id', 'feed_code', 'feed_name', 'source_system', 'last_event_at', 'last_ingested_at', 'stale_threshold_hours', 'status'],
+      sourceFeedRows,
+      true
+    );
+
+    // 13. Decisions / Pending Approvals (populating KPI card + /approvals page)
+    const decisionRows = [0, 1, 2].map((idx) => {
+      const excId = exceptionIds[idx];
+      const status = idx < 2 ? 'Submitted' : 'Approved';
+      return [
+        crypto.randomUUID(),
+        orgId,
+        activeSites[idx % activeSites.length],
+        excId,
+        1,
+        idx === 0 ? 'TRANSFER_STOCK' : idx === 1 ? 'ALTERNATE_SUPPLIER' : 'EXPEDITE_INBOUND',
+        `[SAMPLE] ${idx === 0 ? 'Inter-site safety buffer transfer (+20 units)' : idx === 1 ? 'Alternate qualified supplier allocation' : 'Express air-freight expediting'}`,
+        JSON.stringify({ sampleBatchId: batchId, sourceSite: activeSites[1] ?? primarySite }),
+        `${isoDay(2 + idx)}T18:00:00Z`,
+        20,
+        idx === 0 ? 4 : 0,
+        14500 + idx * 8200,
+        'Generated from starter workspace baseline stock & supplier lead-time snapshot.',
+        `snap-smp-${tag}-${idx + 1}`,
+        JSON.stringify({ stockAvailable: 40, safetyStock: 20, sample: true }),
+        'Recommended recovery action ready for governance approval.',
+        status,
+        actorId,
+        actorId,
+        now,
+        now,
+        now,
+      ];
+    });
+    await batchInsert(
+      tx,
+      'decisions',
+      ['id', 'org_id', 'site_id', 'exception_id', 'revision', 'option_type', 'option_title', 'option_payload_json', 'expected_arrival', 'qty_covered', 'remaining_shortage', 'known_cost_inr', 'assumptions', 'evidence_snapshot_id', 'evidence_snapshot_json', 'rationale', 'status', 'created_by', 'submitted_by', 'submitted_at', 'created_at', 'updated_at'],
+      decisionRows
+    );
+
+    // 14. Purchase Requests, RFQs & Supplier Quotations (populating /procurement tabs)
+    const prIds: string[] = [];
+    const prRows: unknown[][] = [];
+    for (let i = 1; i <= 5; i++) {
+      const prId = crypto.randomUUID();
+      prIds.push(prId);
+      prRows.push([
+        prId,
+        orgId,
+        projectIds[(i - 1) % projectIds.length],
+        activeSites[(i - 1) % activeSites.length],
+        productIds[(i - 1) % productIds.length],
+        `SMP-PR-${tag}-${String(i).padStart(2, '0')}`,
+        50 + i * 10,
+        isoDay(6 + i),
+        85000 + i * 15000,
+        `[SAMPLE] Planned replenishment for ${industry} line #${i}`,
+        i <= 3 ? 'Submitted' : 'Approved',
+        actorId,
+        i > 3 ? actorId : null,
+        i > 3 ? now : null,
+        now,
+        now,
+      ]);
+    }
+    await batchInsert(
+      tx,
+      'purchase_requests',
+      ['id', 'org_id', 'project_id', 'site_id', 'product_id', 'pr_number', 'qty', 'needed_by', 'estimated_cost_inr', 'reason', 'status', 'requested_by', 'approved_by', 'approved_at', 'created_at', 'updated_at'],
+      prRows,
+      true
+    );
+
+    const rfqRows: unknown[][] = [];
+    const quoteRows: unknown[][] = [];
+    for (let i = 1; i <= 3; i++) {
+      const rfqId = crypto.randomUUID();
+      const pid = productIds[(i - 1) % productIds.length];
+      rfqRows.push([
+        rfqId,
+        orgId,
+        prIds[(i - 1) % prIds.length],
+        activeSites[(i - 1) % activeSites.length],
+        pid,
+        `SMP-RFQ-${tag}-${String(i).padStart(2, '0')}`,
+        80 + i * 20,
+        isoDay(5 + i),
+        i === 3 ? 'Awarded' : 'Open',
+        actorId,
+        now,
+      ]);
+      quoteRows.push(
+        [crypto.randomUUID(), orgId, rfqId, supplierIds[(i - 1) % supplierIds.length], 1250 + i * 140, 18, 4 + i, isoDay(30), 'Primary qualified bidder quote', i === 3 ? 'Selected' : 'Submitted', actorId, now],
+        [crypto.randomUUID(), orgId, rfqId, supplierIds[(i + 2) % supplierIds.length], 1340 + i * 150, 18, 3 + i, isoDay(30), 'Secondary alternate quote', 'Submitted', actorId, now]
+      );
+    }
+    await batchInsert(
+      tx,
+      'rfqs',
+      ['id', 'org_id', 'pr_id', 'site_id', 'product_id', 'rfq_number', 'qty', 'due_date', 'status', 'created_by', 'created_at'],
+      rfqRows,
+      true
+    );
+    await batchInsert(
+      tx,
+      'supplier_quotations',
+      ['id', 'org_id', 'rfq_id', 'supplier_id', 'unit_price', 'gst_rate', 'lead_days', 'valid_until', 'notes', 'status', 'submitted_by', 'created_at'],
+      quoteRows
+    );
+
+    // 15. WMS Zones, Rack/Bins & Warehouse Activities (populating /warehouses)
+    const zoneIds: string[] = [];
+    const zoneRows: unknown[][] = [];
+    const binRows: unknown[][] = [];
+    const whActRows: unknown[][] = [];
+    for (let i = 0; i < warehouseIds.length; i++) {
+      const whId = warehouseIds[i];
+      const zId = crypto.randomUUID();
+      zoneIds.push(zId);
+      zoneRows.push([zId, orgId, whId, `SMP-Z${i + 1}`, `High-Bay Storage Zone ${i + 1}`, i === 4 ? 'QUARANTINE' : 'AMBIENT', 500, 260 + i * 25]);
+      binRows.push(
+        [crypto.randomUUID(), orgId, zId, `R${i + 1}-B01`, productIds[i], 45 + i * 5, 100],
+        [crypto.randomUUID(), orgId, zId, `R${i + 1}-B02`, productIds[i + 5], 30 + i * 4, 100]
+      );
+      whActRows.push([
+        crypto.randomUUID(),
+        orgId,
+        whId,
+        i % 2 === 0 ? 'INWARD' : 'OUTWARD',
+        `SMP-ACT-${tag}-${i + 1}`,
+        productIds[i],
+        25 + i * 5,
+        actorId,
+        '[SAMPLE] Warehouse dock movement recorded',
+        now,
+      ]);
+    }
+    await batchInsert(tx, 'warehouse_zones', ['id', 'org_id', 'warehouse_id', 'code', 'name', 'zone_type', 'capacity_units', 'used_units'], zoneRows);
+    await batchInsert(tx, 'warehouse_bins', ['id', 'org_id', 'zone_id', 'bin_code', 'product_id', 'qty', 'capacity_units'], binRows);
+    await batchInsert(tx, 'warehouse_activities', ['id', 'org_id', 'warehouse_id', 'activity_type', 'reference_id', 'product_id', 'qty', 'actor_id', 'notes', 'created_at'], whActRows);
+
+    // 16. Fleet & TMS (Transporters, Vehicles, Drivers, Routes)
+    const trIds: string[] = [];
+    const trRows: unknown[][] = [];
+    const vehRows: unknown[][] = [];
+    const drvRows: unknown[][] = [];
+    const routeRows: unknown[][] = [];
+    for (let i = 1; i <= 3; i++) {
+      const trId = crypto.randomUUID();
+      trIds.push(trId);
+      trRows.push([trId, orgId, `SMP-TR-${tag}-${i}`, `[SAMPLE] Express Freight Partner ${i}`, `+91-98100020${i}`, Number((4.3 + i * 0.2).toFixed(1)), 1]);
+      vehRows.push([crypto.randomUUID(), orgId, trId, `KA-01-SMP-${100 + i}`, i === 1 ? '14ft Reefer' : '32ft Multi-Axle', 8500 + i * 1500, i === 1 ? 'IN_TRANSIT' : 'AVAILABLE']);
+      drvRows.push([crypto.randomUUID(), orgId, trId, `Sample Driver ${i}`, `DL-KA01-202600${i}`, `+91-98200030${i}`, 'ACTIVE']);
+      routeRows.push([crypto.randomUUID(), orgId, `SMP-RT-${tag}-${i}`, 'Bengaluru Hub', i === 1 ? 'Pune Chakan' : i === 2 ? 'Chennai Port' : 'Hyderabad ICD', 540 + i * 140, 11 + i * 3, 18500 + i * 4200]);
+    }
+    await batchInsert(tx, 'transporters', ['id', 'org_id', 'code', 'name', 'contact_phone', 'rating', 'active'], trRows, true);
+    await batchInsert(tx, 'vehicles', ['id', 'org_id', 'transporter_id', 'registration_no', 'vehicle_type', 'capacity_kg', 'status'], vehRows, true);
+    await batchInsert(tx, 'drivers', ['id', 'org_id', 'transporter_id', 'name', 'license_no', 'phone', 'status'], drvRows);
+    await batchInsert(tx, 'routes', ['id', 'org_id', 'code', 'origin_name', 'destination_name', 'distance_km', 'estimated_hours', 'base_freight_inr'], routeRows, true);
+
+    // 17. External Signals & Published Baseline Forecast Run (populating /planning)
+    const signalRows = [
+      [crypto.randomUUID(), orgId, 'MARKET_PRICE', `SMP-${catalog.prefix}-001`, 'Western Corridor', '[SAMPLE] Industrial Alloy Spot Index +6.4%', 'Medium', '+6.4% MoM', 6.4, 'Sample Pack Market Feed', 'MANUAL_OR_CSV', now, now, actorId],
+      [crypto.randomUUID(), orgId, 'WEATHER', null, 'Nhava Sheva / Mumbai Port', '[SAMPLE] Coastal Port Swell Congestion Advisory', 'High', '18h berth delay', null, 'Sample Pack Port Advisory', 'MANUAL_OR_CSV', now, now, actorId],
+      [crypto.randomUUID(), orgId, 'ECONOMIC', null, 'BLR-PUN Highway', '[SAMPLE] Linehaul Spot Freight Rate Revision', 'Low', '+3.2% per ton-km', 3.2, 'Sample Pack TMS Benchmark', 'MANUAL_OR_CSV', now, now, actorId],
+    ];
+    await batchInsert(
+      tx,
+      'external_signals',
+      ['id', 'org_id', 'signal_type', 'material_sku', 'location', 'title', 'severity', 'value_text', 'numeric_delta_pct', 'source_name', 'integration_status', 'observed_at', 'last_synced_at', 'created_by'],
+      signalRows
+    );
+
+    const fcRunId = crypto.randomUUID();
+    await tx.execute(
+      `INSERT INTO forecast_runs (
+        id, org_id, site_id, product_id, method, data_cutoff, horizon_days, confidence_level,
+        data_gaps, wape, mae, bias, sample_days, status, version, revision, created_by, approved_by, published_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'SEASONAL_NAIVE_7D', ?, 14, 'MEDIUM', 'Generated from 30-day starter sample history', 11.4, 2.3, 0.4, 30, 'PUBLISHED', 1, 1, ?, ?, ?, ?, ?)`,
+      [fcRunId, orgId, primarySite, productIds[0], isoDay(-1), actorId, actorId, now, now, now]
+    );
+    const fcPoints = Array.from({ length: 14 }, (_, idx) => {
+      const qty = 16 + (idx % 5);
+      return [crypto.randomUUID(), fcRunId, isoDay(idx + 1), qty, null, qty, Math.max(0, qty - 3), qty + 4];
+    });
+    await batchInsert(
+      tx,
+      'forecast_points',
+      ['id', 'forecast_run_id', 'horizon_date', 'baseline_qty', 'override_qty', 'final_qty', 'lower_bound', 'upper_bound'],
+      fcPoints,
+      true
+    );
+
     const counts = {
       suppliers: 25,
       contractors: 15,
@@ -752,6 +973,14 @@ export async function removeIndustrySamplePack(
       [orgId, orgId]
     );
     await tx.execute(
+      `DELETE FROM decision_reviews WHERE org_id = ? AND decision_id IN (SELECT id FROM decisions WHERE org_id = ? AND exception_id IN (SELECT id FROM exceptions WHERE org_id = ? AND is_sample = 1))`,
+      [orgId, orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM executions WHERE org_id = ? AND decision_id IN (SELECT id FROM decisions WHERE org_id = ? AND exception_id IN (SELECT id FROM exceptions WHERE org_id = ? AND is_sample = 1))`,
+      [orgId, orgId, orgId]
+    );
+    await tx.execute(
       `DELETE FROM decisions WHERE org_id = ? AND exception_id IN (SELECT id FROM exceptions WHERE org_id = ? AND is_sample = 1)`,
       [orgId, orgId]
     );
@@ -768,17 +997,62 @@ export async function removeIndustrySamplePack(
     await tx.execute('DELETE FROM shipments WHERE org_id = ? AND is_sample = 1', [orgId]);
 
     await tx.execute(
+      `DELETE FROM supplier_quotations WHERE org_id = ? AND rfq_id IN (SELECT id FROM rfqs WHERE org_id = ? AND rfq_number LIKE 'SMP-RFQ-%')`,
+      [orgId, orgId]
+    );
+    await tx.execute(`DELETE FROM rfqs WHERE org_id = ? AND rfq_number LIKE 'SMP-RFQ-%'`, [orgId]);
+    await tx.execute(`DELETE FROM purchase_requests WHERE org_id = ? AND pr_number LIKE 'SMP-PR-%'`, [orgId]);
+
+    await tx.execute(
       `DELETE FROM purchase_order_lines WHERE org_id = ? AND po_id IN (SELECT id FROM purchase_orders WHERE org_id = ? AND is_sample = 1)`,
       [orgId, orgId]
     );
     await tx.execute('DELETE FROM purchase_orders WHERE org_id = ? AND is_sample = 1', [orgId]);
 
     await tx.execute(`DELETE FROM notifications WHERE org_id = ? AND dedupe_key LIKE 'smp:%'`, [orgId]);
+    await tx.execute(`DELETE FROM source_feeds WHERE org_id = ? AND feed_code LIKE 'SMP-%'`, [orgId]);
+    await tx.execute(`DELETE FROM external_signals WHERE org_id = ? AND source_name LIKE 'Sample Pack%'`, [orgId]);
+    await tx.execute(
+      `DELETE FROM forecast_overrides WHERE org_id = ? AND forecast_run_id IN (SELECT id FROM forecast_runs WHERE org_id = ? AND product_id IN (SELECT id FROM products WHERE org_id = ? AND is_sample = 1))`,
+      [orgId, orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM forecast_points WHERE forecast_run_id IN (SELECT id FROM forecast_runs WHERE org_id = ? AND product_id IN (SELECT id FROM products WHERE org_id = ? AND is_sample = 1))`,
+      [orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM forecast_runs WHERE org_id = ? AND product_id IN (SELECT id FROM products WHERE org_id = ? AND is_sample = 1)`,
+      [orgId, orgId]
+    );
     await tx.execute(`DELETE FROM demand_observations WHERE org_id = ? AND source_key LIKE 'smp:%'`, [orgId]);
 
     await tx.execute('DELETE FROM projects WHERE org_id = ? AND is_sample = 1', [orgId]);
     await tx.execute('DELETE FROM stock_balances WHERE org_id = ? AND is_sample = 1', [orgId]);
+    await tx.execute(
+      `DELETE FROM warehouse_activities WHERE org_id = ? AND warehouse_id IN (SELECT id FROM warehouses WHERE org_id = ? AND is_sample = 1)`,
+      [orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM warehouse_bins WHERE org_id = ? AND zone_id IN (SELECT id FROM warehouse_zones WHERE org_id = ? AND warehouse_id IN (SELECT id FROM warehouses WHERE org_id = ? AND is_sample = 1))`,
+      [orgId, orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM warehouse_zones WHERE org_id = ? AND warehouse_id IN (SELECT id FROM warehouses WHERE org_id = ? AND is_sample = 1)`,
+      [orgId, orgId]
+    );
     await tx.execute('DELETE FROM warehouses WHERE org_id = ? AND is_sample = 1', [orgId]);
+
+    await tx.execute(
+      `DELETE FROM vehicles WHERE org_id = ? AND transporter_id IN (SELECT id FROM transporters WHERE org_id = ? AND code LIKE 'SMP-TR-%')`,
+      [orgId, orgId]
+    );
+    await tx.execute(
+      `DELETE FROM drivers WHERE org_id = ? AND transporter_id IN (SELECT id FROM transporters WHERE org_id = ? AND code LIKE 'SMP-TR-%')`,
+      [orgId, orgId]
+    );
+    await tx.execute(`DELETE FROM transporters WHERE org_id = ? AND code LIKE 'SMP-TR-%'`, [orgId]);
+    await tx.execute(`DELETE FROM routes WHERE org_id = ? AND code LIKE 'SMP-RT-%'`, [orgId]);
+
     await tx.execute(
       `DELETE FROM supplier_items WHERE org_id = ? AND (supplier_id IN (SELECT id FROM suppliers WHERE org_id = ? AND is_sample = 1) OR product_id IN (SELECT id FROM products WHERE org_id = ? AND is_sample = 1))`,
       [orgId, orgId, orgId]

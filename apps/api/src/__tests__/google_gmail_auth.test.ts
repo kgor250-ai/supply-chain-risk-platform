@@ -465,14 +465,30 @@ describe('V3.1 Google OAuth 2.0 (OIDC + PKCE) & Official Gmail REST API Security
     const cookie = cookiePair(regRes.headers['set-cookie'], 'sc_session');
     expect(cookie).toBeTruthy();
 
-    // Isolated sample pack created inside user's own org only
-    const suppliersRes = await app.inject({
-      method: 'GET',
-      url: '/api/v1/suppliers',
-      headers: { cookie },
-    });
-    expect(suppliersRes.statusCode).toBe(200);
-    expect(suppliersRes.json().items.length).toBeGreaterThan(0);
+    // Isolated sample pack created inside user's own org only across ALL modules
+    const [dashRes, supRes, decRes, prRes, rfqRes, whRes, fleetRes, sigRes, fcRes] = await Promise.all([
+      app.inject({ method: 'GET', url: '/api/v1/dashboard/summary', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/suppliers', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/decisions', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/purchase-requests', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/rfqs', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/warehouses', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/fleet', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/signals', headers: { cookie } }),
+      app.inject({ method: 'GET', url: '/api/v1/forecast-runs', headers: { cookie } }),
+    ]);
+    expect(dashRes.statusCode).toBe(200);
+    expect(dashRes.json().kpis.openCriticalHigh.value).toBeGreaterThan(0);
+    expect(dashRes.json().kpis.pendingApprovals.value).toBe(2);
+    expect(dashRes.json().freshness.feeds.length).toBe(4);
+    expect(supRes.json().items.length).toBe(25);
+    expect(decRes.json().items.length).toBe(3);
+    expect(prRes.json().items.length).toBe(5);
+    expect(rfqRes.json().items.length).toBe(3);
+    expect(whRes.json().items.length).toBe(5);
+    expect(fleetRes.json().transporters.length).toBe(3);
+    expect(sigRes.json().items.length).toBe(3);
+    expect(fcRes.json().items.length).toBe(1);
 
     // Duplicate registration blocked (409)
     const dupRes = await app.inject({

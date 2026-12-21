@@ -112,9 +112,14 @@ export function AppShell({ user, onLogout, title, children }: AppShellProps) {
   const [assistantRes, setAssistantRes] = useState<AssistantResponse | null>(null);
   const [supportedQueries, setSupportedQueries] = useState<Array<{ intent: string; prompt: string }>>([]);
 
+  const isPilotOrg = user.orgId === 'org-apex-pilot';
+  const defaultFrom = isPilotOrg
+    ? '2026-11-16'
+    : new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+  const defaultTo = isPilotOrg ? '2026-12-13' : new Date().toISOString().slice(0, 10);
   const selectedSite = searchParams.get('site_id') ?? 'all';
-  const fromDate = searchParams.get('from') ?? '2026-11-16';
-  const toDate = searchParams.get('to') ?? '2026-12-13';
+  const fromDate = searchParams.get('from') ?? defaultFrom;
+  const toDate = searchParams.get('to') ?? defaultTo;
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);

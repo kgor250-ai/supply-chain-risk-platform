@@ -377,7 +377,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient) {
         jobTitle: jobTitle || null,
         department: department || null,
         companyName: companyName || `${displayName} Workspace`,
-        workspaceMode: body.workspaceMode === 'SAMPLE_PACK' ? 'SAMPLE_PACK' : 'CLEAN',
+        workspaceMode: body.workspaceMode === 'CLEAN' ? 'CLEAN' : 'SAMPLE_PACK',
       });
       await db.execute(
         `INSERT INTO login_attempts (id, email, ip_address, user_agent, otp_request_status, email_delivery_status, verification_status, outcome, reason, user_id, org_id, created_at)

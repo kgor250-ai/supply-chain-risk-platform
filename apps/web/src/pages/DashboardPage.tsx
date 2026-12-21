@@ -109,9 +109,14 @@ export function DashboardPage({ user }: { user: SessionUser }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
 
+  const isPilotOrg = user.orgId === 'org-apex-pilot';
+  const defaultFrom = isPilotOrg
+    ? '2026-11-16'
+    : new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+  const defaultTo = isPilotOrg ? '2026-12-13' : new Date().toISOString().slice(0, 10);
   const siteId = searchParams.get('site_id') ?? 'all';
-  const from = searchParams.get('from') ?? '2026-11-16';
-  const to = searchParams.get('to') ?? '2026-12-13';
+  const from = searchParams.get('from') ?? defaultFrom;
+  const to = searchParams.get('to') ?? defaultTo;
   const qs = `?site_id=${encodeURIComponent(siteId)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
 
   const withSiteParam = (path: string) => {

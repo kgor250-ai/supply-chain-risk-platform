@@ -25,9 +25,13 @@ export async function computeDashboardSummary(
 ) {
   const siteIds = await resolveScopedSiteIds(db, ctx, query.siteId, 'dashboard');
   const placeholders = sqlInPlaceholders(siteIds);
-  const fromDate = (query.from ?? '2026-11-16').slice(0, 10);
-  const toDate = (query.to ?? '2026-12-13').slice(0, 10);
-  const asOfIso = query.asOf ?? config.demoAsOf;
+  const isPilotDemoOrg = ctx.orgId === 'org-apex-pilot';
+  const liveTodayIso = new Date().toISOString();
+  const liveTodayDate = liveTodayIso.slice(0, 10);
+  const liveFromDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+  const fromDate = (query.from ?? (isPilotDemoOrg ? '2026-11-16' : liveFromDate)).slice(0, 10);
+  const toDate = (query.to ?? (isPilotDemoOrg ? '2026-12-13' : liveTodayDate)).slice(0, 10);
+  const asOfIso = query.asOf ?? (isPilotDemoOrg ? config.demoAsOf : liveTodayIso);
   const asOfDate = asOfIso.slice(0, 10);
 
   const activeExceptions = await db.queryAll<{
